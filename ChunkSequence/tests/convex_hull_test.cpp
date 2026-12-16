@@ -3,7 +3,7 @@
 //
 // Each case builds an n-point cloud on the SSDs, runs UpperHull with a *tiny*
 // DRAM budget so the recursion is forced through many out-of-core split levels
-// (exercising ChunkReduce/ChunkFilter + the file plumbing rather than
+// (exercising reduce/filter + the file plumbing rather than
 // short-circuiting into the in-memory base case), and checks the result two
 // ways:
 //
@@ -167,7 +167,7 @@ static bool run_case(const std::string& name, size_t n,
       parlay::tabulate(n, [&](size_t i) { return point{pts[i].x, pts[i].y}; });
   intseq hull_mem = upper_hull(Pts);
 
-  bool pass = check_hull("ChunkPartition", pts, hull, hull_mem, splits,
+  bool pass = check_hull("partition", pts, hull, hull_mem, splits,
                          expect_ext_recursion);
 
   cleanup_prefix(in_prefix);

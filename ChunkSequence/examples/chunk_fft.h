@@ -19,10 +19,6 @@
 //                          pay the strided-read cost directly (cheap on SSDs,
 //                          catastrophic on HDDs).
 //
-// The two stages give a crisp contrast under benchmarks/io_trace.py: stage 1 is
-// large sequential streaming, stage 2 is many small random accesses fanned
-// across all drives.
-//
 // -------------------------- The math (transpose-free four-step) --------------
 // Let the logical input be x[0..N), N = A*B, W_N = exp(-2*pi*i/N).  We *store*
 // x so that physical position p = b*A + a holds the logical element m = a*B + b
@@ -76,12 +72,8 @@
 #include <utility>
 #include <vector>
 
-// external_engine.h (ExternalTransform/ChunkEmitter), utils/simple_queue.h
-// (SimpleQueue) and utils/unordered_file_writer.h have all since been merged
-// into chunk_seq.h, which also pulls in utils/file_utils.h (SYSCALL,
-// GetFileName, GetSSDList, InitIoUringWithRetry) -- one include covers
-// everything this header used to need four for.
 #include "ChunkSequence/Primitives/chunk_seq.h"
+#include "ChunkSequence/Primitives/internal/engine.h"
 #include "configs.h"
 #include "parlay/primitives.h"
 
@@ -409,11 +401,12 @@ inline void stage2_cols(chunk_seq& s1, const Dims& d,
   // matching GetProcessInplaceBudgetBytes's (sort.h) no-fixed-ceiling style.
   const size_t phys = AvailablePhysicalMemoryBytes();
   size_t budget = phys / 8;
-  const bool explicit_budget = getenv("FFT_STAGE2_DRAM_BUDGET_BYTES") != nullptr;
-  if (explicit_budget) budget = std::stoull(getenv("FFT_STAGE2_DRAM_BUDGET_BYTES"));
+  const bool explicit_budget =
+      getenv("FFT_STAGE2_DRAM_BUDGET_BYTES") != nullptr;
+  if (explicit_budget)
+    budget = std::stoull(getenv("FFT_STAGE2_DRAM_BUDGET_BYTES"));
   if (!explicit_budget) {
-    // Reserve headroom for memory this print/print-derived NBUF doesn't
-    // account for, so actual peak RSS stays closer to the printed "peak":
+    // Reserve headroom for memory that NBUF doesn't account for:
     // stage 1's ChunkSequenceReader buffer pool is a process-lifetime
     // singleton that is never freed once allocated (chunk_seq.h's Allocator),
     // so up to its full buf_queue_sz (default 512) * CHUNK_SIZE can still be
@@ -441,10 +434,6 @@ inline void stage2_cols(chunk_seq& s1, const Dims& d,
   nbuf = std::max<size_t>(nbuf, 2);
   const size_t G = std::max<size_t>(1, (nbuf - 2) / 2);
   const size_t S = std::max<size_t>(1, (nbuf - 2) / 2);
-  std::fprintf(
-      stderr,
-      "stage2: NBUF=%zu G=%zu S=%zu qd=%zu tile=%zu MiB (peak %zu MiB)\n", nbuf,
-      G, S, qd, tile_bytes >> 20, (nbuf * tile_bytes) >> 20);
 
   struct Item {
     cd* buf;
@@ -719,8 +708,6 @@ inline chunk_seq transpose_pass(const chunk_seq& s1, const Dims& d,
   while (tb * 2 <= B && 2 * (tb * 2) * A * sizeof(cd) <= budget) tb <<= 1;
   const size_t band_bytes = tb * A * sizeof(cd);
   const size_t qd = std::min<size_t>(A, 512);
-  std::fprintf(stderr, "transpose: tb=%zu rows  band=%zu MiB (x2)  qd=%zu\n",
-               tb, band_bytes >> 20, qd);
 
   cd* band =
       (cd*)aligned_alloc(O_DIRECT_MEMORY_ALIGNMENT, band_bytes);  // tb x A

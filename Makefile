@@ -62,7 +62,8 @@ EXAMPLE_BINARIES := $(BINDIR)/primesExample $(BINDIR)/kmpExample \
                     $(BINDIR)/linefitExample $(BINDIR)/convex_hullExample \
                     $(BINDIR)/samplesortExample $(BINDIR)/primitive_demosExample \
                     $(BINDIR)/fftExample $(BINDIR)/fft_transposeExample \
-                    $(BINDIR)/bellman_fordExample $(BINDIR)/external_uniqueExample
+                    $(BINDIR)/bellman_fordExample $(BINDIR)/external_uniqueExample \
+                    $(BINDIR)/io_uring_filterExample
 
 
 .PHONY: all clean distclean deps test check-mounts examples format format-check
@@ -274,10 +275,9 @@ $(BINDIR)/externalRmatTest: ChunkSequence/tests/external_rmat_test.cpp $(UTIL_OB
 $(BINDIR)/primesTest: ChunkSequence/tests/primes_test.cpp $(UTIL_OBJS)
 	$(LINKD)
 
-# linefitTest cross-checks against examples/in_memory_baselines.h's global
-# linefit (self-contained in this repo, no deps/ dependency), so no
+# linefitTest cross-checks against upstream linefit.h, so it needs the
 # order-only prereq.
-$(BINDIR)/linefitTest: ChunkSequence/tests/linefit_test.cpp $(UTIL_OBJS)
+$(BINDIR)/linefitTest: ChunkSequence/tests/linefit_test.cpp $(UTIL_OBJS) | deps/parlaylib-examples
 	$(LINKD)
 
 # fftTest includes upstream fast_fourier_transform.h (complex_fft, its

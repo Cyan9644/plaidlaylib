@@ -10,11 +10,10 @@
 #include <atomic>
 #include <cstdlib>
 
-// cut.h / flatten.h / materialize.h / segmented_reduce.h have all since been
-// merged into secondary_primitives.h; delayed::cut lives in delayed.h.
 #include "ChunkSequence/Primitives/chunk_seq.h"
 #include "ChunkSequence/Primitives/delayed.h"
-#include "ChunkSequence/Primitives/secondary_primitives.h"
+#include "ChunkSequence/Primitives/internal/access.h"
+#include "ChunkSequence/Primitives/primitives.h"
 #include "utils/file_utils.h"
 
 using vertex = size_t;
@@ -64,15 +63,14 @@ struct chunk_csr {
 
   // method to return a delayed external sequence of adjacent
   auto delay_get_adjacent(size_t n) const {
-    return plaid::delayed::cut<weighted_edge>(
-        this->edges, this->degree_scan[n], this->degree_scan[n + 1]);
+    return plaid::delayed::cut<weighted_edge>(this->edges, this->degree_scan[n],
+                                              this->degree_scan[n + 1]);
   }
 
   bool edge_exist(size_t n, size_t edge_id) {
-    parlay::sequence<weighted_edge> inter =
-        plaid::materialize<weighted_edge>(
-            plaid::sequential_cut_no_compression<weighted_edge>(
-                this->edges, this->degree_scan[n], this->degree_scan[n + 1]));
+    parlay::sequence<weighted_edge> inter = plaid::materialize<weighted_edge>(
+        plaid::sequential_cut_no_compression<weighted_edge>(
+            this->edges, this->degree_scan[n], this->degree_scan[n + 1]));
     auto iterator = parlay::find_if(inter, [&](const weighted_edge& e) {
       return e.connecting_vertex == edge_id;
     });
@@ -83,14 +81,6 @@ struct chunk_csr {
   }
   size_t degree_of(size_t node_id) {
     return (this->degree_scan[node_id + 1] - this->degree_scan[node_id]);
-  }
-
-  template <typename R, typename ElemFn, typename Monoid>
-  parlay::sequence<R> segmented_reduce_over_edges(ElemFn elem_to_val,
-                                                  Monoid monoid,
-                                                  size_t reader_threads = 10) {
-    return plaid::ChunkSegmentedReduce<weighted_edge, R>(
-        this->edges, this->degree_scan, elem_to_val, monoid, reader_threads);
   }
 
   // Small fast field parsers for from_file(): advance p past one

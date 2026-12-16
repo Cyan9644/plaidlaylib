@@ -40,18 +40,17 @@
 
 #include "ChunkSequence/Primitives/chunk_seq.h"
 #include "ChunkSequence/Primitives/delayed.h"
-#include "ChunkSequence/Primitives/secondary_primitives.h"
+#include "ChunkSequence/Primitives/primitives.h"
 #include "ChunkSequence/Primitives/sort.h"
+#include "ChunkSequence/helper/segmented_reduce.h"
 #include "absl/log/check.h"
 #include "parlay/parallel.h"
 #include "parlay/sequence.h"
-#include "utils/bench_drives.h"
+#include "utils/drive_files.h"
 #include "utils/file_utils.h"
 
 // ============================================================================
 // iota -- tabulate / iota / consolidate round-trip
-//
-// (was ChunkSequence/tests/iota_test.cpp)
 // ============================================================================
 
 namespace test_iota {
@@ -193,9 +192,7 @@ int run(int argc, char* argv[]) {
 }  // namespace test_iota
 
 // ============================================================================
-// map -- ChunkMap, incl. the sizeof(R) > sizeof(T) fanout
-//
-// (was ChunkSequence/tests/map_test.cpp)
+// map -- map, incl. the sizeof(R) > sizeof(T) fanout
 // ============================================================================
 
 namespace test_map {
@@ -260,8 +257,7 @@ bool run_test(const std::string& name, const chunk_seq& input,
               std::function<R(uint64_t)> f) {
   std::cout << "  " << name << " ... " << std::flush;
 
-  const chunk_seq output =
-      plaid::ChunkMap<uint64_t, R>(input, result_prefix, f);
+  const chunk_seq output = plaid::map<uint64_t, R>(input, result_prefix, f);
 
   // Assert output files are on configured SSD mounts.
   {
@@ -375,9 +371,7 @@ int run(int argc, char* argv[]) {
 }  // namespace test_map
 
 // ============================================================================
-// reduce -- ChunkReduce folds
-//
-// (was ChunkSequence/tests/reduce_test.cpp)
+// reduce -- reduce folds
 // ============================================================================
 
 namespace test_reduce {
@@ -442,23 +436,23 @@ int run(int argc, char* argv[]) {
   bool all_pass = true;
 
   // sum of 0+1+…+(n-1) = n*(n-1)/2
-  all_pass &= report("sum  0+1+…+(n-1)",
-                     plaid::ChunkReduce<uint64_t>(input, SumMonoid{}),
-                     (uint64_t)(n - 1) * n / 2);
+  all_pass &=
+      report("sum  0+1+…+(n-1)", plaid::reduce<uint64_t>(input, SumMonoid{}),
+             (uint64_t)(n - 1) * n / 2);
 
   // max element of iota(n) = n-1
   all_pass &=
-      report("max  element", plaid::ChunkReduce<uint64_t>(input, MaxMonoid{}),
+      report("max  element", plaid::reduce<uint64_t>(input, MaxMonoid{}),
              (uint64_t)(n - 1));
 
   // min element of iota(n) = 0
-  all_pass &= report("min  element",
-                     plaid::ChunkReduce<uint64_t>(input, MinMonoid{}), 0ULL);
+  all_pass &=
+      report("min  element", plaid::reduce<uint64_t>(input, MinMonoid{}), 0ULL);
 
   // XOR of 0^1^…^(n-1), computed via closed-form prefix formula
-  all_pass &= report("xor  0^1^…^(n-1)",
-                     plaid::ChunkReduce<uint64_t>(input, XorMonoid{}),
-                     xor_prefix((uint64_t)(n - 1)));
+  all_pass &=
+      report("xor  0^1^…^(n-1)", plaid::reduce<uint64_t>(input, XorMonoid{}),
+             xor_prefix((uint64_t)(n - 1)));
 
   std::cout << "\n" << (all_pass ? "ALL PASS" : "SOME FAILED") << "\n";
   return all_pass ? 0 : 1;
@@ -467,9 +461,7 @@ int run(int argc, char* argv[]) {
 }  // namespace test_reduce
 
 // ============================================================================
-// scan -- ChunkScan, both passes + returned total
-//
-// (was ChunkSequence/tests/scan_test.cpp)
+// scan -- scan, both passes + returned total
 // ============================================================================
 
 namespace test_scan {
@@ -554,7 +546,7 @@ bool verify_chunk(const chunk& c, size_t elems_per_input_chunk,
 
 // Run one named scan test case, return true iff all chunks verify correctly.
 // f_expected(global_idx) gives the expected exclusive-scan value at global_idx;
-// expected_total is the grand total ChunkScan must also return.
+// expected_total is the grand total scan must also return.
 template <typename Monoid, typename R = uint64_t>
 bool run_test(const std::string& name, const chunk_seq& input,
               const std::string& result_prefix, size_t elems_per_input_chunk,
@@ -565,7 +557,7 @@ bool run_test(const std::string& name, const chunk_seq& input,
   // Plain variables (not a structured binding) so `output` can be captured by
   // the parlay::parallel_for lambda below under -std=c++17.
   const auto scan_result =
-      plaid::ChunkScan<uint64_t, R>(input, result_prefix, monoid);
+      plaid::scan<uint64_t, R>(input, result_prefix, monoid);
   const chunk_seq& output = scan_result.first;
   const R total = scan_result.second;
 
@@ -679,9 +671,7 @@ int run(int argc, char* argv[]) {
 }  // namespace test_scan
 
 // ============================================================================
-// segmented_reduce -- ChunkSegmentedReduce boundary merge
-//
-// (was ChunkSequence/tests/segmented_reduce_test.cpp)
+// segmented_reduce -- segmented_reduce boundary merge
 // ============================================================================
 
 namespace test_segmented_reduce {
@@ -726,7 +716,7 @@ static std::vector<size_t> make_bounds(size_t n, size_t ept) {
   return bounds;
 }
 
-// Verify a ChunkSegmentedReduce result against a per-segment closed form
+// Verify a segmented_reduce result against a per-segment closed form
 // expected_fn(lo, hi) -> R, reporting up to 5 mismatches.
 template <typename R, typename ExpectedFn>
 static bool verify(const std::string& name, const parlay::sequence<R>& got,
@@ -760,8 +750,17 @@ static uint64_t expected_max(size_t lo, size_t hi) {
   return lo < hi ? (uint64_t)(hi - 1) : 0ULL;
 }
 
+template <typename T, typename F, typename Monoid>
+static parlay::sequence<uint64_t> seg_reduce(
+    const chunk_seq& input, const parlay::sequence<size_t>& bounds, F value_of,
+    Monoid monoid) {
+  namespace d = plaid::delayed;
+  return d::segmented_reduce(d::map(d::delay<T>(input), value_of), bounds,
+                             monoid);
+}
+
 // A 32-byte record type (sizeof(T) != sizeof(uint64_t)) so this test also
-// covers ChunkSegmentedReduce addressing chunks by CHUNK_SIZE/sizeof(T)
+// covers segmented_reduce addressing chunks by CHUNK_SIZE/sizeof(T)
 // rather than the global (uint64_t-sized) ELEMS_PER_CHUNK -- the exact bug
 // class previously seen in the delayed::cut path for 32-byte elements.
 struct rec32 {
@@ -785,21 +784,15 @@ int run(int argc, char* argv[]) {
     const parlay::sequence<size_t> bounds(bounds_v.begin(), bounds_v.end());
     auto id = [](uint64_t x) { return x; };
 
-    all_pass &=
-        verify<uint64_t>("sum",
-                         plaid::ChunkSegmentedReduce<uint64_t, uint64_t>(
-                             input, bounds, id, SumMonoid{}),
-                         bounds_v, expected_sum);
-    all_pass &=
-        verify<uint64_t>("min",
-                         plaid::ChunkSegmentedReduce<uint64_t, uint64_t>(
-                             input, bounds, id, MinMonoid{}),
-                         bounds_v, expected_min);
-    all_pass &=
-        verify<uint64_t>("max",
-                         plaid::ChunkSegmentedReduce<uint64_t, uint64_t>(
-                             input, bounds, id, MaxMonoid{}),
-                         bounds_v, expected_max);
+    all_pass &= verify<uint64_t>(
+        "sum", seg_reduce<uint64_t>(input, bounds, id, SumMonoid{}), bounds_v,
+        expected_sum);
+    all_pass &= verify<uint64_t>(
+        "min", seg_reduce<uint64_t>(input, bounds, id, MinMonoid{}), bounds_v,
+        expected_min);
+    all_pass &= verify<uint64_t>(
+        "max", seg_reduce<uint64_t>(input, bounds, id, MaxMonoid{}), bounds_v,
+        expected_max);
   }
 
   {
@@ -818,18 +811,15 @@ int run(int argc, char* argv[]) {
     const parlay::sequence<size_t> bounds(bounds_v.begin(), bounds_v.end());
     auto id = [](const rec32& r) { return r.v; };
 
-    all_pass &= verify<uint64_t>("sum (32B elems)",
-                                 plaid::ChunkSegmentedReduce<rec32, uint64_t>(
-                                     input, bounds, id, SumMonoid{}),
-                                 bounds_v, expected_sum);
-    all_pass &= verify<uint64_t>("min (32B elems)",
-                                 plaid::ChunkSegmentedReduce<rec32, uint64_t>(
-                                     input, bounds, id, MinMonoid{}),
-                                 bounds_v, expected_min);
-    all_pass &= verify<uint64_t>("max (32B elems)",
-                                 plaid::ChunkSegmentedReduce<rec32, uint64_t>(
-                                     input, bounds, id, MaxMonoid{}),
-                                 bounds_v, expected_max);
+    all_pass &= verify<uint64_t>(
+        "sum (32B elems)", seg_reduce<rec32>(input, bounds, id, SumMonoid{}),
+        bounds_v, expected_sum);
+    all_pass &= verify<uint64_t>(
+        "min (32B elems)", seg_reduce<rec32>(input, bounds, id, MinMonoid{}),
+        bounds_v, expected_min);
+    all_pass &= verify<uint64_t>(
+        "max (32B elems)", seg_reduce<rec32>(input, bounds, id, MaxMonoid{}),
+        bounds_v, expected_max);
 
     for (const auto& c : input.chunks) unlink(c.filename.c_str());
   }
@@ -841,9 +831,7 @@ int run(int argc, char* argv[]) {
 }  // namespace test_segmented_reduce
 
 // ============================================================================
-// find_if -- ChunkFindIf
-//
-// (was ChunkSequence/tests/find_if_test.cpp)
+// find_if -- find_if
 // ============================================================================
 
 namespace test_find_if {
@@ -877,22 +865,20 @@ int run(int argc, char* argv[]) {
   for (size_t t : targets) {
     all_pass &= report(
         "find_if(== " + std::to_string(t) + ")",
-        plaid::ChunkFindIf<uint64_t>(input, [t](uint64_t x) { return x == t; }),
-        t);
+        plaid::find_if<uint64_t>(input, [t](uint64_t x) { return x == t; }), t);
   }
 
   // Predicate that is never satisfied -> not found -> returns n.
   all_pass &= report(
       "find_if(no match)",
-      plaid::ChunkFindIf<uint64_t>(input, [n](uint64_t x) { return x >= n; }),
-      n);
+      plaid::find_if<uint64_t>(input, [n](uint64_t x) { return x >= n; }), n);
 
   // Predicate satisfied by many elements -> first satisfying index.
   // x >= n/2 first holds at x == n/2, i.e. position n/2.
-  all_pass &= report("find_if(>= n/2)",
-                     plaid::ChunkFindIf<uint64_t>(
-                         input, [n](uint64_t x) { return x >= n / 2; }),
-                     n / 2);
+  all_pass &= report(
+      "find_if(>= n/2)",
+      plaid::find_if<uint64_t>(input, [n](uint64_t x) { return x >= n / 2; }),
+      n / 2);
 
   std::cout << "\n" << (all_pass ? "ALL PASS" : "SOME FAILED") << "\n";
   return all_pass ? 0 : 1;
@@ -901,9 +887,7 @@ int run(int argc, char* argv[]) {
 }  // namespace test_find_if
 
 // ============================================================================
-// histogram -- ChunkHistogramByIndex / ByKey
-//
-// (was ChunkSequence/tests/histogram_test.cpp)
+// histogram -- histogram_by_index / ByKey
 // ============================================================================
 
 namespace test_histogram {
@@ -927,7 +911,7 @@ int run(int argc, char* argv[]) {
   // 1. Histogram of iota(n) with num_unique = n: every value 0..n-1 appears
   //    exactly once, so every bucket must be 1.
   {
-    auto h = plaid::ChunkHistogramByIndex<uint64_t>(input, n);
+    auto h = plaid::histogram_by_index<uint64_t>(input, n);
     bool ok = (h.size() == n);
     for (size_t b = 0; ok && b < n; b++) ok = (h[b] == 1);
     all_pass &= report("iota(n): all buckets == 1", ok);
@@ -937,9 +921,9 @@ int run(int argc, char* argv[]) {
   //    divides n, that's exactly n/k per bucket.
   {
     const size_t k = 10;
-    chunk_seq mod = plaid::ChunkMap<uint64_t>(
-        input, "hist_mod", [k](uint64_t x) { return x % k; });
-    auto h = plaid::ChunkHistogramByIndex<uint64_t>(mod, k);
+    chunk_seq mod = plaid::map<uint64_t>(input, "hist_mod",
+                                         [k](uint64_t x) { return x % k; });
+    auto h = plaid::histogram_by_index<uint64_t>(mod, k);
     bool ok = (h.size() == k);
     size_t sum = 0;
     for (size_t b = 0; b < k; b++) {
@@ -951,20 +935,20 @@ int run(int argc, char* argv[]) {
     all_pass &= report("(x % 10): per-bucket counts + total", ok);
   }
 
-  // 3. ChunkHistogramByKey vs. ChunkHistogramByIndex on the equivalent
+  // 3. histogram_by_index vs. histogram_by_index on the equivalent
   //    pre-mapped id sequence: the keyed variant derives the same bucket
   //    id on the fly (key_fn = x % k) instead of reading it off disk, so
   //    the two must agree exactly.
   {
     const size_t k = 10;
-    chunk_seq mod = plaid::ChunkMap<uint64_t>(
-        input, "hist_mod_key", [k](uint64_t x) { return x % k; });
-    auto h_idx = plaid::ChunkHistogramByIndex<uint64_t>(mod, k);
-    auto h_key = plaid::ChunkHistogramByKey<uint64_t>(
+    chunk_seq mod = plaid::map<uint64_t>(input, "hist_mod_key",
+                                         [k](uint64_t x) { return x % k; });
+    auto h_idx = plaid::histogram_by_index<uint64_t>(mod, k);
+    auto h_key = plaid::histogram_by_index<uint64_t>(
         input, k, [k](uint64_t x) { return x % k; });
     bool ok = (h_key.size() == k) && (h_idx.size() == k);
     for (size_t b = 0; ok && b < k; b++) ok = (h_key[b] == h_idx[b]);
-    all_pass &= report("ChunkHistogramByKey matches ByIndex", ok);
+    all_pass &= report("histogram_by_index matches ByIndex", ok);
   }
 
   std::cout << "\n" << (all_pass ? "ALL PASS" : "SOME FAILED") << "\n";
@@ -975,8 +959,6 @@ int run(int argc, char* argv[]) {
 
 // ============================================================================
 // scalar -- scalar probes (scan_find / linear_find)
-//
-// (was ChunkSequence/tests/scalar_test.cpp)
 // ============================================================================
 
 namespace test_scalar {
@@ -1092,8 +1074,8 @@ int run(int argc, char* argv[]) {
     size_t tail_i = n;
     for (size_t k = 0; k < 5 && ok; k++, tail_i++)
       if (buf[tail_i] != (T)(1'000'000'000ULL + k)) {
-        expect(false, "consolidated[" + std::to_string(tail_i) +
-                          "] (RMW tail) wrong");
+        expect(false,
+               "consolidated[" + std::to_string(tail_i) + "] (RMW tail) wrong");
         ok = false;
       }
     for (size_t j = 0; j < room && ok; j++, tail_i++)
@@ -1133,9 +1115,7 @@ int run(int argc, char* argv[]) {
 }  // namespace test_scalar
 
 // ============================================================================
-// filter -- ChunkFilter dense packing + carry
-//
-// (was ChunkSequence/tests/filter_test.cpp)
+// filter -- filter dense packing + carry
 // ============================================================================
 
 namespace test_filter {
@@ -1153,7 +1133,7 @@ static void cleanup_prefix(const std::string& prefix) {
     unlink(GetFileName(prefix, d).c_str());
 }
 
-// Builds iota(n), applies ChunkFilter, consolidates the survivor stream in
+// Builds iota(n), applies filter, consolidates the survivor stream in
 // index order to a local file, and verifies every element equals expected_at(j)
 // — i.e. that filter PRESERVES global element order across batch boundaries
 // (which the order-insensitive sum check in run_filter_test cannot catch).
@@ -1169,7 +1149,7 @@ static bool run_order_test(const std::string& name, size_t n,
 
   const std::string out_prefix = "filter_test_out";
   const std::string consolidated = "filter_test_order_consolidated";
-  chunk_seq filtered = plaid::ChunkFilter<uint64_t>(seq, out_prefix, pred);
+  chunk_seq filtered = plaid::filter<uint64_t>(seq, out_prefix, pred);
 
   bool pass = true;
 
@@ -1237,7 +1217,7 @@ static bool run_order_test(const std::string& name, size_t n,
   return pass;
 }
 
-// Builds iota(n), applies ChunkFilter with pred, verifies count / packing /
+// Builds iota(n), applies filter with pred, verifies count / packing /
 // index-order / sum, cleans up everything, and returns true iff all checks
 // pass.
 //
@@ -1253,7 +1233,7 @@ static bool run_filter_test(const std::string& name, size_t n,
   chunk_seq seq = plaid::iota(n);
 
   const std::string out_prefix = "filter_test_out";
-  chunk_seq filtered = plaid::ChunkFilter<uint64_t>(seq, out_prefix, pred);
+  chunk_seq filtered = plaid::filter<uint64_t>(seq, out_prefix, pred);
 
   bool pass = true;
 
@@ -1309,10 +1289,9 @@ static bool run_filter_test(const std::string& name, size_t n,
     }
   }
 
-  // 5. Sum via ChunkReduce (skip for empty output to avoid reducing empty seq).
+  // 5. Sum via reduce (skip for empty output to avoid reducing empty seq).
   if (expected_count > 0) {
-    const uint64_t actual_sum =
-        plaid::ChunkReduce<uint64_t>(filtered, SumMonoid{});
+    const uint64_t actual_sum = plaid::reduce<uint64_t>(filtered, SumMonoid{});
     if (actual_sum != expected_sum) {
       std::cout << "    FAIL sum: got=" << actual_sum
                 << " expected=" << expected_sum << "\n";
@@ -1437,9 +1416,7 @@ int run(int argc, char* argv[]) {
 }  // namespace test_filter
 
 // ============================================================================
-// flat_tabulate -- ChunkFlatTabulate
-//
-// (was ChunkSequence/tests/flat_tabulate_test.cpp)
+// flat_tabulate -- flat_tabulate
 // ============================================================================
 
 namespace test_flat_tabulate {
@@ -1559,8 +1536,8 @@ static bool test_identity() {
       3 * ELEMS_PER_CHUNK + 7;  // spans multiple chunks, non-aligned
   const std::string prefix = "ft_identity";
 
-  chunk_seq result = plaid::ChunkFlatTabulate<uint64_t>(
-      n, prefix, [](size_t start, size_t end) {
+  chunk_seq result =
+      plaid::flat_tabulate<uint64_t>(n, prefix, [](size_t start, size_t end) {
         parlay::sequence<uint64_t> out(end - start);
         for (size_t i = 0; i < end - start; i++) out[i] = (uint64_t)(start + i);
         return out;
@@ -1610,8 +1587,8 @@ static bool test_odds() {
   const size_t n = 2 * ELEMS_PER_CHUNK + 5;
   const std::string prefix = "ft_odds";
 
-  chunk_seq result = plaid::ChunkFlatTabulate<uint64_t>(
-      n, prefix, [](size_t start, size_t end) {
+  chunk_seq result =
+      plaid::flat_tabulate<uint64_t>(n, prefix, [](size_t start, size_t end) {
         parlay::sequence<uint64_t> out;
         size_t s = (start % 2 == 0) ? start + 1 : start;
         for (size_t i = s; i < end; i += 2) out.push_back((uint64_t)i);
@@ -1658,7 +1635,7 @@ static bool test_empty_output() {
   std::cout << "test_empty_output\n" << std::flush;
   const std::string prefix = "ft_empty";
 
-  chunk_seq result = plaid::ChunkFlatTabulate<uint64_t>(
+  chunk_seq result = plaid::flat_tabulate<uint64_t>(
       ELEMS_PER_CHUNK, prefix,
       [](size_t, size_t) { return parlay::sequence<uint64_t>{}; });
 
@@ -1686,7 +1663,7 @@ static bool test_primes_count(size_t n) {
   while ((long long)(sqrt_n + 1) * (sqrt_n + 1) <= (long long)n) sqrt_n++;
   parlay::sequence<long> small = in_mem_primes(sqrt_n);
 
-  chunk_seq result = plaid::ChunkFlatTabulate<uint64_t>(
+  chunk_seq result = plaid::flat_tabulate<uint64_t>(
       n + 1, prefix, [&](size_t start, size_t end) {
         std::vector<bool> flags(end - start, true);
         for (long p : small) {
@@ -1754,7 +1731,7 @@ static bool test_chunk_boundary() {
   while ((long long)(sqrt_n + 1) * (sqrt_n + 1) <= (long long)n) sqrt_n++;
   parlay::sequence<long> small = in_mem_primes(sqrt_n);
 
-  chunk_seq result = plaid::ChunkFlatTabulate<uint64_t>(
+  chunk_seq result = plaid::flat_tabulate<uint64_t>(
       n + 1, prefix, [&](size_t start, size_t end) {
         std::vector<bool> flags(end - start, true);
         for (long p : small) {
@@ -1825,7 +1802,7 @@ static bool test_consolidate_output() {
   while ((long long)(sqrt_n + 1) * (sqrt_n + 1) <= (long long)n) sqrt_n++;
   parlay::sequence<long> small = in_mem_primes(sqrt_n);
 
-  chunk_seq result = plaid::ChunkFlatTabulate<uint64_t>(
+  chunk_seq result = plaid::flat_tabulate<uint64_t>(
       n + 1, prefix, [&](size_t start, size_t end) {
         std::vector<bool> flags(end - start, true);
         for (long p : small) {
@@ -1928,9 +1905,7 @@ int run(int argc, char* argv[]) {
 }  // namespace test_flat_tabulate
 
 // ============================================================================
-// flat_map -- ChunkFlatMap, incl. the forward halo
-//
-// (was ChunkSequence/tests/flat_map_test.cpp)
+// flat_map -- flat_map, incl. the forward halo
 // ============================================================================
 
 namespace test_flat_map {
@@ -2029,7 +2004,7 @@ static bool test_halo0(size_t n, const std::function<uint64_t(size_t)>& gen) {
 
   chunk_seq input = plaid::tabulate<uint64_t>(n, in_prefix, gen);
   std::atomic<bool> saw_bad_halo{false};
-  chunk_seq matches = plaid::ChunkFlatMap<uint64_t, uint64_t>(
+  chunk_seq matches = plaid::flat_map<uint64_t, uint64_t>(
       input, out_prefix, /*halo=*/0,
       [&](const uint64_t* data, size_t cnt, uint64_t /*gpos*/,
           const uint64_t* halo, size_t halo_n) {
@@ -2073,7 +2048,7 @@ static bool test_halo1(const std::string& name, size_t n,
 
   chunk_seq input = plaid::tabulate<uint64_t>(n, in_prefix, gen);
   std::atomic<bool> bad_final{false};
-  chunk_seq matches = plaid::ChunkFlatMap<uint64_t, uint64_t>(
+  chunk_seq matches = plaid::flat_map<uint64_t, uint64_t>(
       input, out_prefix, /*halo=*/1,
       [&](const uint64_t* data, size_t cnt, uint64_t gpos, const uint64_t* halo,
           size_t halo_n) {
@@ -2115,8 +2090,8 @@ static bool test_elementwise(size_t n,
   const std::string out_prefix = "flatmap_out";
 
   chunk_seq input = plaid::tabulate<uint64_t>(n, in_prefix, gen);
-  chunk_seq matches = plaid::ChunkFlatMap<uint64_t, uint64_t>(
-      input, out_prefix, [](uint64_t v) {
+  chunk_seq matches =
+      plaid::flat_map<uint64_t, uint64_t>(input, out_prefix, [](uint64_t v) {
         parlay::sequence<uint64_t> out;
         for (uint64_t k = 0; k < v % 3; k++) out.push_back(v);
         return out;
@@ -2188,14 +2163,12 @@ int run(int argc, char* argv[]) {
 }  // namespace test_flat_map
 
 // ============================================================================
-// partition -- ChunkPartition k-way split + PARTITION_DROP
-//
-// (was ChunkSequence/tests/partition_test.cpp)
+// partition -- partition k-way split + PARTITION_DROP
 // ============================================================================
 
 namespace test_partition {
 
-// Correctness test for ChunkPartition (chunk_partition.h).
+// Correctness test for partition (chunk_partition.h).
 //
 // Builds a uint64_t sequence 0..n-1, partitions it into k buckets by a key
 // function that also drops some elements, and verifies:
@@ -2230,7 +2203,7 @@ int run(int argc, char* argv[]) {
   chunk_seq seq = plaid::tabulate<uint64_t>(
       n, in_prefix, [](size_t i) { return (uint64_t)i; });
 
-  std::vector<chunk_seq> parts = plaid::ChunkPartition<uint64_t>(
+  std::vector<chunk_seq> parts = plaid::partition<uint64_t>(
       seq, k, out_prefix, [k](uint64_t v) { return key_of(v, k); });
 
   bool pass = true;
@@ -2323,8 +2296,6 @@ int run(int argc, char* argv[]) {
 
 // ============================================================================
 // group_by -- group_by_index / group_by_key
-//
-// (was ChunkSequence/tests/group_by_test.cpp)
 // ============================================================================
 
 namespace test_group_by {
@@ -2333,7 +2304,7 @@ namespace test_group_by {
 //
 // group_by_index: builds a uint64_t sequence 0..n-1, groups it into k buckets
 // by v % k (no drop -- group_by_index has no drop sentinel, unlike
-// ChunkPartition), and verifies:
+// partition), and verifies:
 //   1. every element in bucket b really has v % k == b,
 //   2. every input value appears exactly once across the buckets (full
 //      coverage, since nothing can be dropped),
@@ -2457,7 +2428,7 @@ int run(int argc, char* argv[]) {
   // case above, this exercises BucketWriter's per-bucket setup cost
   // (Primitives/chunk_seq.h: a Request pool entry and scatter buffers sized
   // per bucket, not per element) at a bucket count large relative to n, the
-  // regime that crashed benchmarks/summary_figure.py's group_by_index demo
+  // regime that crashed the group_by_index demo
   // (ChunkSequence/examples/primitive_demos.cpp) before it started scaling
   // its bucket count with n/RAM instead of using a fixed 4096. cleanup here
   // must unlink one file per bucket, not per drive -- reusing cleanup_prefix
@@ -2553,13 +2524,11 @@ int run(int argc, char* argv[]) {
 
 // ============================================================================
 // reverse -- in-place chunk_seq reversal
-//
-// (was ChunkSequence/Primitives/reverse.h)
 // ============================================================================
 
 namespace test_reverse {
 
-// Correctness test for plaid::reverse (secondary_primitives.h): builds
+// Correctness test for plaid::reverse (primitives.h): builds
 // 0..n-1, reverses it out-of-core, and checks the readback matches
 // std::reverse on a DRAM copy -- exercised at a size that spans multiple
 // chunks with a partial last chunk, and again at a size that fits in exactly
@@ -2617,16 +2586,14 @@ int run(int argc, char* argv[]) {
 
 // ============================================================================
 // chunk_operation -- ChunkOperation apply<> + process_inplace_budgeted
-//
-// (was ChunkSequence/tests/chunk_operation_test.cpp)
 // ============================================================================
 
 namespace test_chunk_operation {
 
 // Correctness test for ChunkOperation's dispatch front door
-// (ExternalPrimitives/chunk_operation.h) and the DRAM-budget-checked,
+// (sort.h) and the DRAM-budget-checked,
 // wave-batched process_inplace_budgeted engine it's built on
-// (ExternalPrimitives/small_sequence_ops.h). Exercises Sort and Shuffle under
+// (sort.h). Exercises Sort and Shuffle under
 // both a default (single-wave) and an artificially small (forced multi-wave)
 // DRAM budget.
 //
@@ -2738,8 +2705,8 @@ int run(int argc, char* argv[]) {
 
   std::cout << "elems_per_bucket=" << elems_per_bucket
             << " bucket_bytes=" << bucket_bytes
-            << " small_budget=" << small_budget
-            << " (effective " << effective_budget << ")\n";
+            << " small_budget=" << small_budget << " (effective "
+            << effective_budget << ")\n";
 
   bool pass = true;
 
@@ -2750,7 +2717,7 @@ int run(int argc, char* argv[]) {
         build_buckets(num_buckets, elems_per_bucket, "co_sort_default");
     apply<ChunkOperation::Sort, uint64_t>(buckets);
     pass &= check_sort(buckets, elems_per_bucket, "sort (default budget)");
-    bench_drives::clear_drives({"co_sort_default"});
+    remove_drive_files({"co_sort_default"});
   }
 
   // -- Sort, forced multi-wave --------------------------------------------
@@ -2761,7 +2728,7 @@ int run(int argc, char* argv[]) {
     apply<ChunkOperation::Sort, uint64_t>(buckets);
     pass &= check_sort(buckets, elems_per_bucket,
                        "sort (forced multi-wave budget)");
-    bench_drives::clear_drives({"co_sort_multiwave"});
+    remove_drive_files({"co_sort_multiwave"});
   }
 
   // -- Shuffle, default (single-wave) budget ------------------------------
@@ -2772,7 +2739,7 @@ int run(int argc, char* argv[]) {
     apply<ChunkOperation::Shuffle, uint64_t>(buckets, {}, /*seed=*/42);
     pass &=
         check_shuffle(buckets, elems_per_bucket, "shuffle (default budget)");
-    bench_drives::clear_drives({"co_shuf_default"});
+    remove_drive_files({"co_shuf_default"});
   }
 
   // -- Shuffle, forced multi-wave ------------------------------------------
@@ -2783,7 +2750,7 @@ int run(int argc, char* argv[]) {
     apply<ChunkOperation::Shuffle, uint64_t>(buckets, {}, /*seed=*/1234);
     pass &= check_shuffle(buckets, elems_per_bucket,
                           "shuffle (forced multi-wave budget)");
-    bench_drives::clear_drives({"co_shuf_multiwave"});
+    remove_drive_files({"co_shuf_multiwave"});
   }
   clear_budget();
 
@@ -2795,8 +2762,6 @@ int run(int argc, char* argv[]) {
 
 // ============================================================================
 // combined -- multi-primitive pipelines end to end
-//
-// (was ChunkSequence/tests/combined_test.cpp)
 // ============================================================================
 
 namespace test_combined {
@@ -2804,8 +2769,8 @@ namespace test_combined {
 // Combined / integration test for the ChunkSequence primitives.
 //
 // Where the per-primitive tests (map/reduce/filter/scan) check one operation in
-// isolation against a closed form, this suite *chains* tabulate/iota → ChunkMap
-// → ChunkFilter → ChunkScan → ChunkReduce and verifies the composed result
+// isolation against a closed form, this suite *chains* tabulate/iota → map
+// → filter → scan → reduce and verifies the composed result
 // against a plain serial reference computed over a std::vector.  Each pipeline
 // is run across a battery of edge-case sizes: empty, single element, partial
 // last chunk, exact chunk boundary, just over a chunk, several chunks, and (for
@@ -2953,10 +2918,10 @@ static void run_size(size_t n) {
 
   const std::vector<uint64_t> base = ref_iota(n);
 
-  // ── ChunkMap: x -> x+1 (in-place, T==R) ──────────────────────────────────
+  // ── map: x -> x+1 (in-place, T==R) ──────────────────────────────────
   {
     chunk_seq seq = plaid::iota(n);
-    chunk_seq out = plaid::ChunkMap<uint64_t>(
+    chunk_seq out = plaid::map<uint64_t>(
         seq, "comb_map",
         std::function<uint64_t(uint64_t)>([](uint64_t x) { return x + 1; }));
     expect_eq_vec<uint64_t>("map  x->x+1", out,
@@ -2965,10 +2930,10 @@ static void run_size(size_t n) {
     cleanup_prefix("comb_map");
   }
 
-  // ── ChunkMap: type-changing u64 -> u32 (non-in-place path) ───────────────
+  // ── map: type-changing u64 -> u32 (non-in-place path) ───────────────
   {
     chunk_seq seq = plaid::iota(n);
-    chunk_seq out = plaid::ChunkMap<uint64_t, uint32_t>(
+    chunk_seq out = plaid::map<uint64_t, uint32_t>(
         seq, "comb_map32", std::function<uint32_t(uint64_t)>([](uint64_t x) {
           return (uint32_t)(x & 0xFFFFFFFFu);
         }));
@@ -2980,11 +2945,10 @@ static void run_size(size_t n) {
     cleanup_prefix("comb_map32");
   }
 
-  // ── ChunkScan: exclusive sum, with returned total ────────────────────────
+  // ── scan: exclusive sum, with returned total ────────────────────────
   {
     chunk_seq seq = plaid::iota(n);
-    auto [out, total] =
-        plaid::ChunkScan<uint64_t>(seq, "comb_scan", SumMonoid{});
+    auto [out, total] = plaid::scan<uint64_t>(seq, "comb_scan", SumMonoid{});
     uint64_t ref_total = 0;
     auto ref = ref_scan_excl(base, SumMonoid{}, &ref_total);
     expect_eq_vec<uint64_t>("scan sum (exclusive)", out, ref);
@@ -2993,10 +2957,10 @@ static void run_size(size_t n) {
     cleanup_prefix("comb_scan");
   }
 
-  // ── ChunkFilter: keep evens, order-preserving ────────────────────────────
+  // ── filter: keep evens, order-preserving ────────────────────────────
   {
     chunk_seq seq = plaid::iota(n);
-    chunk_seq out = plaid::ChunkFilter<uint64_t>(
+    chunk_seq out = plaid::filter<uint64_t>(
         seq, "comb_flt",
         std::function<bool(uint64_t)>([](uint64_t x) { return x % 2 == 0; }));
     expect_eq_vec<uint64_t>(
@@ -3006,17 +2970,17 @@ static void run_size(size_t n) {
     cleanup_prefix("comb_flt");
   }
 
-  // ── ChunkReduce: sum / max / min / xor (scalars, identity-correct on empty)
+  // ── reduce: sum / max / min / xor (scalars, identity-correct on empty)
   // ─
   {
     chunk_seq seq = plaid::iota(n);
-    expect_scalar("reduce sum", plaid::ChunkReduce<uint64_t>(seq, SumMonoid{}),
+    expect_scalar("reduce sum", plaid::reduce<uint64_t>(seq, SumMonoid{}),
                   ref_reduce(base, SumMonoid{}));
-    expect_scalar("reduce max", plaid::ChunkReduce<uint64_t>(seq, MaxMonoid{}),
+    expect_scalar("reduce max", plaid::reduce<uint64_t>(seq, MaxMonoid{}),
                   ref_reduce(base, MaxMonoid{}));
-    expect_scalar("reduce min", plaid::ChunkReduce<uint64_t>(seq, MinMonoid{}),
+    expect_scalar("reduce min", plaid::reduce<uint64_t>(seq, MinMonoid{}),
                   ref_reduce(base, MinMonoid{}));
-    expect_scalar("reduce xor", plaid::ChunkReduce<uint64_t>(seq, XorMonoid{}),
+    expect_scalar("reduce xor", plaid::reduce<uint64_t>(seq, XorMonoid{}),
                   ref_reduce(base, XorMonoid{}));
     cleanup_prefix("iota");
   }
@@ -3025,16 +2989,16 @@ static void run_size(size_t n) {
   // iota(n) -> (3x+1) -> keep even -> exclusive-sum scan -> max reduce.
   {
     chunk_seq seq = plaid::iota(n);
-    chunk_seq mapped = plaid::ChunkMap<uint64_t>(
+    chunk_seq mapped = plaid::map<uint64_t>(
         seq, "comb_p_map", std::function<uint64_t(uint64_t)>([](uint64_t x) {
           return 3 * x + 1;
         }));
-    chunk_seq filt = plaid::ChunkFilter<uint64_t>(
+    chunk_seq filt = plaid::filter<uint64_t>(
         mapped, "comb_p_flt",
         std::function<bool(uint64_t)>([](uint64_t x) { return x % 2 == 0; }));
     auto [scanned, total] =
-        plaid::ChunkScan<uint64_t>(filt, "comb_p_scan", SumMonoid{});
-    uint64_t mx = plaid::ChunkReduce<uint64_t>(scanned, MaxMonoid{});
+        plaid::scan<uint64_t>(filt, "comb_p_scan", SumMonoid{});
+    uint64_t mx = plaid::reduce<uint64_t>(scanned, MaxMonoid{});
 
     // Serial reference of the same chain.
     auto rv = ref_map(base, [](uint64_t x) { return 3 * x + 1; });
@@ -3065,7 +3029,7 @@ static void run_edge_cases() {
   // filter that keeps everything → identity-shaped, order preserved.
   {
     chunk_seq seq = plaid::iota(n);
-    chunk_seq out = plaid::ChunkFilter<uint64_t>(
+    chunk_seq out = plaid::filter<uint64_t>(
         seq, "edge_flt_all",
         std::function<bool(uint64_t)>([](uint64_t) { return true; }));
     expect_eq_vec<uint64_t>("filter keep-all == input", out, base);
@@ -3077,17 +3041,17 @@ static void run_edge_cases() {
   // seq.
   {
     chunk_seq seq = plaid::iota(n);
-    chunk_seq empty = plaid::ChunkFilter<uint64_t>(
+    chunk_seq empty = plaid::filter<uint64_t>(
         seq, "edge_flt_none",
         std::function<bool(uint64_t)>([](uint64_t) { return false; }));
     expect_scalar("filter drop-all -> 0 chunks", empty.chunks.size(), 0);
 
     auto [sc, total] =
-        plaid::ChunkScan<uint64_t>(empty, "edge_scan_empty", SumMonoid{});
+        plaid::scan<uint64_t>(empty, "edge_scan_empty", SumMonoid{});
     expect_scalar("scan(empty) -> 0 chunks", sc.chunks.size(), 0);
     expect_scalar("scan(empty) total == identity", total, 0);
     expect_scalar("reduce(empty) == identity",
-                  plaid::ChunkReduce<uint64_t>(empty, SumMonoid{}), 0);
+                  plaid::reduce<uint64_t>(empty, SumMonoid{}), 0);
     cleanup_prefix("iota");
     cleanup_prefix("edge_flt_none");
     cleanup_prefix("edge_scan_empty");
@@ -3115,32 +3079,30 @@ static void run_multibatch() {
   std::cout << "  multi-batch  n=" << n << "  (" << chunks << " chunks)\n";
 
   chunk_seq seq = plaid::iota(n);
-  chunk_seq filt = plaid::ChunkFilter<uint64_t>(
+  chunk_seq filt = plaid::filter<uint64_t>(
       seq, "mb_flt",
       std::function<bool(uint64_t)>([](uint64_t x) { return x % 2 == 0; }));
 
   // Survivors of iota(n) with x%2==0 are 0,2,…,n-2: count = n/2.
   const uint64_t cnt = n / 2;
   expect_scalar("filter count == n/2",
-                plaid::ChunkReduce<uint64_t, uint64_t>(
-                    plaid::ChunkMap<uint64_t>(filt, "mb_ones",
-                                              std::function<uint64_t(uint64_t)>(
-                                                  [](uint64_t) { return 1; })),
+                plaid::reduce<uint64_t, uint64_t>(
+                    plaid::map<uint64_t>(filt, "mb_ones",
+                                         std::function<uint64_t(uint64_t)>(
+                                             [](uint64_t) { return 1; })),
                     SumMonoid{}),
                 cnt);
   cleanup_prefix("mb_ones");
 
   // sum of survivors = 0+2+…+2(cnt-1) = cnt*(cnt-1).
   expect_scalar("filter survivor sum",
-                plaid::ChunkReduce<uint64_t>(filt, SumMonoid{}),
-                cnt * (cnt - 1));
+                plaid::reduce<uint64_t>(filt, SumMonoid{}), cnt * (cnt - 1));
 
   // Exclusive scan total over the survivors == survivor sum.
-  auto [sc, total] = plaid::ChunkScan<uint64_t>(filt, "mb_scan", SumMonoid{});
+  auto [sc, total] = plaid::scan<uint64_t>(filt, "mb_scan", SumMonoid{});
   expect_scalar("scan total == survivor sum", total, cnt * (cnt - 1));
   // Largest exclusive prefix is the sum of all but the last survivor.
-  expect_scalar("scan max prefix",
-                plaid::ChunkReduce<uint64_t>(sc, MaxMonoid{}),
+  expect_scalar("scan max prefix", plaid::reduce<uint64_t>(sc, MaxMonoid{}),
                 cnt * (cnt - 1) - 2 * (cnt - 1));
 
   cleanup_prefix("iota");
@@ -3180,13 +3142,11 @@ int run(int argc, char* argv[]) {
 
 // ============================================================================
 // samplesort -- sample_sort correctness + drive striping
-//
-// (was ChunkSequence/tests/samplesort_striped_test.cpp)
 // ============================================================================
 
 namespace test_samplesort {
 
-// Correctness + placement test for external_samplesort.h's sample_sort.
+// Correctness + placement test for sort.h's sample_sort.
 //
 // sample_sort's bucketing step routes through group_by_index
 // (Primitives/group_by.h), which shares its bounded BucketWriter substrate
@@ -3280,7 +3240,7 @@ int run(int argc, char* argv[]) {
   // Sweep every file this sort touched.  sample_sort has no prefix parameter
   // of its own (it always uses "ss_bucket_"/"ss_base_" + a process-global
   // counter), so those two fixed prefixes are swept alongside the input's.
-  bench_drives::clear_drives({prefix, "ss_bucket_", "ss_base_"});
+  remove_drive_files({prefix, "ss_bucket_", "ss_base_"});
 
   std::cout << (pass ? "PASS" : "FAIL") << "\n";
   return pass ? 0 : 1;
@@ -3289,7 +3249,8 @@ int run(int argc, char* argv[]) {
 }  // namespace test_samplesort
 
 // ============================================================================
-// pack -- plaid::pack / pack_if / pack_value (Primitives/secondary_primitives.h)
+// pack -- plaid::pack / pack_if / pack_value
+// (Primitives/primitives.h)
 // ============================================================================
 
 namespace test_pack {
@@ -3299,9 +3260,10 @@ static bool check_equal(const chunk_seq& got_seq,
                         const char* label) {
   std::vector<uint64_t> got = got_seq.to_vector<uint64_t>();
   bool ok = (got.size() == expected.size()) &&
-           std::equal(got.begin(), got.end(), expected.begin());
-  std::cout << "  " << (ok ? "OK" : "FAIL") << " " << label << ": size="
-            << got.size() << " (expected " << expected.size() << ")\n";
+            std::equal(got.begin(), got.end(), expected.begin());
+  std::cout << "  " << (ok ? "OK" : "FAIL") << " " << label
+            << ": size=" << got.size() << " (expected " << expected.size()
+            << ")\n";
   return ok;
 }
 
@@ -3328,8 +3290,8 @@ int run(int argc, char* argv[]) {
     chunk_seq packed_bool = plaid::pack<uint64_t>(input, "pack_bool", flags);
     pass &= check_equal(packed_bool, expected, "pack (boolean gate)");
 
-    chunk_seq ids = plaid::ChunkMap<uint64_t>(
-        input, "pack_if_ids", [](uint64_t x) { return x % 3; });
+    chunk_seq ids = plaid::map<uint64_t>(input, "pack_if_ids",
+                                         [](uint64_t x) { return x % 3; });
     chunk_seq packed_if = plaid::pack_if<uint64_t, uint64_t>(
         input, "pack_if_out", ids, [](uint64_t id) { return id != 0; });
     pass &= check_equal(packed_if, expected, "pack_if (selector gate)");
@@ -3338,9 +3300,8 @@ int run(int argc, char* argv[]) {
         input, "pack_value_out", [](uint64_t x) { return x % 3 != 0; });
     pass &= check_equal(packed_value, expected, "pack_value (value gate)");
 
-    bench_drives::clear_drives(
-        {"pack_in", "pack_bool", "pack_if_ids", "pack_if_out",
-         "pack_value_out"});
+    remove_drive_files({"pack_in", "pack_bool", "pack_if_ids", "pack_if_out",
+                        "pack_value_out"});
   }
 
   // Edge: predicate always false (pack_value) -> empty result.
@@ -3348,10 +3309,10 @@ int run(int argc, char* argv[]) {
     const size_t small_n = ELEMS_PER_CHUNK / 2;
     chunk_seq input = plaid::tabulate<uint64_t>(
         small_n, "pack_edge_in", [](size_t i) { return (uint64_t)i; });
-    chunk_seq out = plaid::pack_value<uint64_t>(
-        input, "pack_edge_out", [](uint64_t) { return false; });
+    chunk_seq out = plaid::pack_value<uint64_t>(input, "pack_edge_out",
+                                                [](uint64_t) { return false; });
     pass &= check_equal(out, {}, "pack_value (all-fail -> empty)");
-    bench_drives::clear_drives({"pack_edge_in", "pack_edge_out"});
+    remove_drive_files({"pack_edge_in", "pack_edge_out"});
   }
 
   // Edge: predicate always true (pack) -> identical to input.
@@ -3364,7 +3325,7 @@ int run(int argc, char* argv[]) {
     parlay::sequence<bool> all_true(small_n, true);
     chunk_seq out = plaid::pack<uint64_t>(input, "pack_edge2_out", all_true);
     pass &= check_equal(out, expected, "pack (all-pass -> identity)");
-    bench_drives::clear_drives({"pack_edge2_in", "pack_edge2_out"});
+    remove_drive_files({"pack_edge2_in", "pack_edge2_out"});
   }
 
   std::cout << (pass ? "PASS" : "FAIL") << "\n";
@@ -3374,7 +3335,7 @@ int run(int argc, char* argv[]) {
 }  // namespace test_pack
 
 // ============================================================================
-// random_shuffle -- random_shuffle_method / plaid::Permutation (sort.h)
+// random_shuffle (sort.h)
 // ============================================================================
 
 namespace test_random_shuffle {
@@ -3419,45 +3380,36 @@ int run(int argc, char* argv[]) {
       (argc > 1) ? std::stoull(argv[1]) : (2 * ELEMS_PER_CHUNK + 12345);
   bool pass = true;
 
-  // -- random_shuffle_method: valid, non-identity permutation --------------
-  {
-    chunk_seq in =
-        plaid::tabulate<T>(n, "rshuf_in", [](size_t i) { return (T)i; });
-    chunk_seq out = random_shuffle_method<T>(in, "rshuf_out");
-    pass &= is_nontrivial_permutation(out, n, "random_shuffle_method");
-    bench_drives::clear_drives({"rshuf_in", "rshuf_out"});
-  }
-
-  // -- Permutation::Permute: valid, non-identity permutation ----------------
+  // -- random_shuffle: valid, non-identity permutation ----------------
   {
     chunk_seq in =
         plaid::tabulate<T>(n, "perm_in", [](size_t i) { return (T)i; });
-    plaid::Permutation<T> permuter;
-    chunk_seq out = permuter.Permute(in, "perm_out", /*seed=*/42);
-    pass &= is_nontrivial_permutation(out, n, "Permutation::Permute");
-    bench_drives::clear_drives({"perm_in", "perm_out"});
+    chunk_seq out = plaid::random_shuffle<T>(in, "perm_out", /*seed=*/42);
+    pass &= is_nontrivial_permutation(out, n, "random_shuffle");
+    remove_drive_files({"perm_in", "perm_out"});
   }
 
-  // -- Permutation::Permute: deterministic for a fixed seed ------------------
+  // -- random_shuffle: deterministic for a fixed seed ------------------
   // Two independent, identically-built inputs (different file prefixes, so
   // no shared on-disk state) shuffled with the same seed must produce
-  // byte-identical output, per Permute's own documented contract.
+  // byte-identical output, per random_shuffle's own documented contract.
   {
     chunk_seq in_a =
         plaid::tabulate<T>(n, "perm_det_in_a", [](size_t i) { return (T)i; });
     chunk_seq in_b =
         plaid::tabulate<T>(n, "perm_det_in_b", [](size_t i) { return (T)i; });
-    plaid::Permutation<T> permuter_a, permuter_b;
-    chunk_seq out_a = permuter_a.Permute(in_a, "perm_det_out_a", /*seed=*/7);
-    chunk_seq out_b = permuter_b.Permute(in_b, "perm_det_out_b", /*seed=*/7);
+    chunk_seq out_a =
+        plaid::random_shuffle<T>(in_a, "perm_det_out_a", /*seed=*/7);
+    chunk_seq out_b =
+        plaid::random_shuffle<T>(in_b, "perm_det_out_b", /*seed=*/7);
     std::vector<T> va = out_a.to_vector<T>(), vb = out_b.to_vector<T>();
     bool det_ok = (va.size() == vb.size()) &&
-                 std::equal(va.begin(), va.end(), vb.begin());
+                  std::equal(va.begin(), va.end(), vb.begin());
     std::cout << "  " << (det_ok ? "OK" : "FAIL")
-              << " Permutation::Permute: same seed -> identical output\n";
+              << " random_shuffle: same seed -> identical output\n";
     pass &= det_ok;
-    bench_drives::clear_drives({"perm_det_in_a", "perm_det_in_b",
-                                "perm_det_out_a", "perm_det_out_b"});
+    remove_drive_files(
+        {"perm_det_in_a", "perm_det_in_b", "perm_det_out_a", "perm_det_out_b"});
   }
 
   std::cout << (pass ? "PASS" : "FAIL") << "\n";
@@ -3497,7 +3449,7 @@ int main(int argc, char* argv[]) {
           {"samplesort", &test_samplesort::run},
           {"pack", &test_pack::run},
           {"random_shuffle", &test_random_shuffle::run},
-      };
+  };
 
   size_t failed = 0;
   for (const auto& c : kCases) {

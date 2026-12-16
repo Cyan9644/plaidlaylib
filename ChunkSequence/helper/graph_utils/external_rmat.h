@@ -60,21 +60,15 @@
 #include <string>
 #include <utility>
 
-// dense_pack.h has since been merged into chunk_seq.h (DensePackStream).
 #include "ChunkSequence/Primitives/chunk_seq.h"
 #include "ChunkSequence/examples/direct_samplesort.h"
 #include "absl/log/check.h"
 #include "configs.h"
 
 // rmat_edge / the weight distribution are reused verbatim from the in-memory
-// reference so the two graphs match.  This too must precede the macro-defining
-// header below -- `vertex` is graph_utils' template parameter.
-#include "ChunkSequence/helper/graph_utils/graph_utils.h"
-
-// Parsed last: this #defines bare `vertex`/`weight` macros with no #undef, so
-// everything above must already be preprocessed.  Nothing below may use those
-// two words as identifiers.
+// reference so the two graphs match.
 #include "ChunkSequence/helper/external_compressed_sparse_row.h"
+#include "ChunkSequence/helper/graph_utils/graph_utils.h"
 
 namespace ExternalGraphUtils {
 
@@ -135,9 +129,6 @@ inline long double weight_of(size_t u, size_t v, long double minw,
 
 // Remove every file on every drive whose name begins with `prefix` (sort
 // leaves tag-suffixed intermediates a GetFileName enumeration would miss).
-// Was plaid::sa_detail::sweep (ChunkSequence/examples/external_TODO/
-// chunk_sa_common.h, not otherwise recovered here) -- reimplemented locally
-// rather than pulling in that whole (unrelated) suffix-array header.
 inline void sweep(const std::string& prefix) {
   for (const std::string& dir : GetSSDList()) {
     std::error_code ec;
@@ -181,22 +172,20 @@ inline chunk_csr external_rmat_symmetric_graph(size_t n_req, size_t m_req,
   // half already computed, so this does 2x upstream's generation work.  That
   // is the cheaper trade: the alternative (generate m_gen edges, then a map
   // pass emitting the reversed copy) costs a full read + write pass over the
-  // edge list -- hundreds of GB of I/O at benchmark scale -- to save some
+  // edge list -- hundreds of GB of I/O at large n -- to save some
   // logn-deep recursions that the drives are waiting on anyway.
   const std::string gen_pfx = prefix + "_gen";
-  chunk_seq raw =
-      plaid::tabulate<src_edge>(2 * m_gen, gen_pfx, [&](size_t i) {
-        const bool reversed = (i >= m_gen);
-        auto [u, v] =
-            detail::rmat_edge_at(reversed ? i - m_gen : i, logn, a, b, c);
-        if (reversed) std::swap(u, v);
-        return src_edge{u, v, detail::weight_of(u, v, minw, maxw)};
-      });
+  chunk_seq raw = plaid::tabulate<src_edge>(2 * m_gen, gen_pfx, [&](size_t i) {
+    const bool reversed = (i >= m_gen);
+    auto [u, v] = detail::rmat_edge_at(reversed ? i - m_gen : i, logn, a, b, c);
+    if (reversed) std::swap(u, v);
+    return src_edge{u, v, detail::weight_of(u, v, minw, maxw)};
+  });
 
   // ── 2. CSR order ─────────────────────────────────────────────────────────
   const std::string srt_pfx = prefix + "_srt";
-  chunk_seq sorted = plaid::direct_sample_sort<src_edge>(
-      raw, std::less<>{}, srt_pfx);
+  chunk_seq sorted =
+      plaid::direct_sample_sort<src_edge>(raw, std::less<>{}, srt_pfx);
   detail::sweep(gen_pfx);
 
   // The forward halo below is only a correct "logical successor" if no chunk

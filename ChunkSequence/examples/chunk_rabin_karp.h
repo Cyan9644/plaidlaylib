@@ -87,8 +87,8 @@ inline void RkScanChunk(const CharT* text, long n_b, const CharT* overlap,
  * match-start positions as a tightly packed, index-ordered chunk_seq of
  * uint64_t (in text order).
  *
- * Same chunk structure as ChunkKmp (examples/chunk_kmp.h): a thin ChunkFlatMap
- * (chunk_flat_map.h) body with a forward halo of m-1, so a match starting in
+ * Same chunk structure as ChunkKmp (examples/chunk_kmp.h): a thin flat_map
+ * body with a forward halo of m-1, so a match starting in
  * chunk k can extend up to m-1 chars into chunk k+1 (supplied by the engine as
  * the next chunk's head).  Within a chunk the search is the classic
  * rolling-window Rabin-Karp rather than parlaylib's prefix-hash scans, which
@@ -125,7 +125,7 @@ chunk_seq ChunkRabinKarp(const chunk_seq& seq, const std::string& result_prefix,
         pattern_hash * x +
         detail::field((unsigned int)(std::make_unsigned_t<CharT>)(*pat)[i]);
 
-  return ChunkFlatMap<CharT, uint64_t>(
+  return plaid::flat_map<CharT, uint64_t>(
       seq, result_prefix, /*halo=*/(size_t)(m - 1),
       [pat, m, pattern_hash, x, x_m1](const CharT* text, size_t n,
                                       uint64_t gpos, const CharT* halo,

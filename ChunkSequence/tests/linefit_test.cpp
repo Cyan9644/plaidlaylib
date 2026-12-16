@@ -1,3 +1,5 @@
+#include "parlaylib-examples/linefit.h"
+
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -8,7 +10,6 @@
 
 #include "ChunkSequence/Primitives/chunk_seq.h"
 #include "ChunkSequence/examples/chunk_linefit.h"
-#include "ChunkSequence/examples/in_memory_baselines.h"
 #include "parlay/primitives.h"
 #include "parlay/random.h"
 #include "utils/file_utils.h"
@@ -16,7 +17,7 @@
 // Correctness test for plaid::linefit (chunk_linefit.h, a fully-delayed
 // least-squares fit -- zip x/y and reduce, never materializing the zipped
 // points), previously untested anywhere in ChunkSequence/tests/.  Cross-checks
-// against the independent DRAM reference `::linefit` (in_memory_baselines.h,
+// against the independent DRAM reference `::linefit` (parlaylib's linefit.h,
 // a hand-ported Numerical-Recipes-style fit, not derived from the out-of-core
 // code under test) within a relative tolerance -- the out-of-core fit sums
 // x/y in chunk-grouped order while the reference sums linearly, so the two

@@ -1,3 +1,5 @@
+// delayed.h -- lazy versions of the primitives, fused into one pass.
+
 #ifndef CHUNK_DELAYED_H
 #define CHUNK_DELAYED_H
 
@@ -20,6 +22,7 @@
 #include <vector>
 
 #include "ChunkSequence/Primitives/chunk_seq.h"
+#include "ChunkSequence/Primitives/internal/engine.h"
 #include "absl/log/check.h"
 #include "configs.h"
 #include "parlay/primitives.h"
@@ -27,7 +30,7 @@
 
 namespace plaid {
 // Retained name for the input-chunk batch size (== the DensePack batch size).
-// Defined here rather than alongside ChunkFilter so that delayed.h depends on
+// Defined here rather than alongside filter so that delayed.h depends on
 // nothing but the substrate: primitives.h includes THIS header (materialize
 // runs over delayed sources), so a dependency the other way would be a cycle.
 static constexpr size_t FILTER_BATCH_SIZE = DENSE_PACK_BATCH_SIZE;
@@ -581,7 +584,7 @@ auto delay(const chunk_seq& seq) {
 // A delayed [start_index, end_index) slice of an on-SSD chunk_seq, re-indexed
 // to start at 0.  Unlike `delay`, which is an identity view (chunk i of the
 // view IS chunk i of the source), this re-windows the source, so consuming it
-// (e.g. via `reduce`, `force`, or ExternalPrimitives' delayed-source
+// (e.g. via `reduce`, `force`, or the delayed-source
 // `materialize`) never writes the slice back to disk the way
 // sequential_cut_no_compression does.
 template <class T = uint64_t>
@@ -757,7 +760,7 @@ PlannedChunks<D> plan_chunks(const D& d, size_t nc) {
 // while later chunks are still being read (no window barrier).  body must be
 // chunk-disjoint and order-independent — true for reduce (writes sums[ci]) and
 // force (writes chunk ci's precomputed drive/slot).  reader_threads defaults to
-// 10 to match the eager ChunkReduce reader (the config that reaches device-read
+// 10 to match the eager reduce reader (the config that reaches device-read
 // speed); one reader serves the whole pass, so there is no per-window setup
 // cost.
 template <class D, class Body>
@@ -842,7 +845,7 @@ void for_each_chunk(const D& d, Body&& body, size_t reader_threads = 10,
 // opens and CHUNK_SIZE allocations happen once across MANY calls instead of
 // once per call.  Meant to be constructed once (e.g. one per
 // parlay::worker_id() slot, held for an algorithm's whole lifetime -- see
-// chunk_partition.h's / count_sort.h's per-worker-slot idiom, valid because a
+// partition's / count_sort's per-worker-slot idiom, valid because a
 // parlay task runs uninterrupted on one worker) and threaded through every
 // sequential_for_each_chunk / sequential_materialize call that would otherwise
 // pay open()+aligned_alloc() per call (e.g. Bellman-Ford's per-vertex
@@ -913,7 +916,7 @@ struct SequentialReadContext {
 // already-parallel outer loop: the async drivers above pay reader_threads
 // io_uring rings + a dispatcher thread per call, a cost a few-hundred-byte
 // payload never amortizes when paid once per outer-loop iteration.  Modeled
-// on ExternalPrimitives/materialize.h's sequential_materialize(chunk_seq), but
+// on primitives.h's sequential_materialize(chunk_seq), but
 // generalized to any delayed node D via the existing generic Planner/Resolver
 // interface -- not specific to cut_source.  Unlike for_each_chunk there is no
 // upfront across-chunk planning; each logical chunk is planned, read, and
@@ -964,150 +967,6 @@ template <class D, class Body>
 void sequential_for_each_chunk(const D& d, Body&& body) {
   SequentialReadContext ctx;
   sequential_for_each_chunk(d, ctx, std::forward<Body>(body));
-}
-
-// Reusable execution context for repeatedly running for_each_chunk /
-// segmented_reduce over the SAME physical read plan across many calls -- the
-// async-driver analogue of SequentialReadContext above, but for
-// for_each_chunk's ChunkSequenceReader/dispatcher-thread path instead of
-// sequential_for_each_chunk's blocking-pread path.
-//
-// Meant to be constructed ONCE outside a fixed-point iteration's round loop
-// (e.g. external_bellman_ford_fast, ChunkSequence/examples/
-// chunk_bellman_ford.h) and passed into every round's
-// for_each_chunk/segmented_reduce call, so the expensive part -- io_uring
-// rings, reader OS threads, and fd opens (see PersistentChunkSequenceReader,
-// chunk_seq_reader.h) -- is paid ONCE for the whole run instead of once per
-// round.
-//
-// CONTRACT (same-shape reads): every call sharing one PersistentReadContext<D>
-// must plan to the exact same physical reads, in the same order, as the `d`
-// passed to the constructor -- same source chunk_seq(s), same chunk
-// count/order.  The context plans ONCE (at construction) and its
-// PersistentChunkSequenceReader replays that fixed plan every round; only
-// `d`'s runtime VALUES (e.g. a captured distance array) may differ between
-// calls, not its STRUCTURE.  This holds for Bellman-Ford: `graph.edges` /
-// `graph.degree_scan` never change across rounds, only the map lambda's
-// captured `d` does, so per_edge's plan (chunks read from graph.edges) is
-// identical every round.  A caller whose read plan genuinely differs between
-// calls must NOT share a context -- use the plain (non-context) overloads.
-// The context-aware for_each_chunk overload below CHECKs this contract on
-// every call (fail loud rather than silently misroute completions).
-//
-// CONCURRENCY: at most one call into a shared context may be in flight at a
-// time (mirrors PersistentChunkSequenceReader's single-round-in-flight
-// requirement).  A fixed-point round loop is inherently sequential -- each
-// round's call fully returns before the next round starts -- so this holds
-// trivially and needs no extra synchronization on the caller side.
-//
-// LIFETIME: must outlive every for_each_chunk/segmented_reduce call that uses
-// it.  Non-copyable (owns threads/fds via its reader).
-template <class D>
-class PersistentReadContext {
- public:
-  explicit PersistentReadContext(const D& d, size_t reader_threads = 10,
-                                 size_t queue_depth = 32,
-                                 size_t max_requests = 16,
-                                 size_t buf_queue_sz = 128) {
-    const size_t nc = d.num_chunks();
-    auto pc = detail::plan_chunks(d, nc);
-    expected_reads = std::move(pc.refs);
-    chunk_seq rs;
-    rs.chunks = expected_reads;
-    if (!expected_reads.empty())
-      reader.Start(rs, reader_threads, queue_depth, max_requests, buf_queue_sz);
-  }
-
-  PersistentReadContext(const PersistentReadContext&) = delete;
-  PersistentReadContext& operator=(const PersistentReadContext&) = delete;
-  ~PersistentReadContext() =
-      default;  // reader's dtor joins threads, closes fds
-
-  PersistentChunkSequenceReader<char> reader;
-  std::vector<chunk>
-      expected_reads;  // captured at construction; validated every call
-};
-
-// Persistent-context overload: reuses ctx's already-running io_uring rings +
-// reader worker threads (see PersistentReadContext /
-// PersistentChunkSequenceReader) instead of building a fresh
-// ChunkSequenceReader/reader-thread set for this call.  `d` must plan to the
-// SAME physical reads every call sharing `ctx` (see PersistentReadContext's
-// class doc above) -- validated via CHECK below. The dispatcher thread and
-// compute-worker pool are still spawned fresh each call (cheap: no io_uring/fd
-// setup); only ctx's reader persists across calls. `compute_workers` has the
-// same meaning as the plain overload.
-template <class D, class Body>
-void for_each_chunk(const D& d, Body&& body, PersistentReadContext<D>& ctx,
-                    size_t compute_workers = 0) {
-  const size_t nc = d.num_chunks();
-  if (nc == 0) return;
-  if (compute_workers == 0) compute_workers = parlay::num_workers();
-
-  auto pc = detail::plan_chunks(d, nc);
-  std::vector<chunk>& refs = pc.refs;
-  std::vector<uint32_t>& owner = pc.owner;
-  std::vector<size_t>& first = pc.first;
-  std::vector<size_t>& remaining = pc.remaining;
-  std::vector<std::vector<char*>>& cbufs = pc.cbufs;
-  std::vector<std::vector<uint32_t>>& cslots = pc.cslots;
-  const size_t total = refs.size();
-
-  CHECK(total == ctx.expected_reads.size())
-      << "PersistentReadContext: read plan changed between calls (expected "
-      << ctx.expected_reads.size() << " reads, got " << total << ")";
-  for (size_t k = 0; k < total; k++)
-    CHECK(refs[k].filename == ctx.expected_reads[k].filename &&
-          refs[k].begin_addr == ctx.expected_reads[k].begin_addr &&
-          refs[k].used == ctx.expected_reads[k].used)
-        << "PersistentReadContext: read plan diverged at read " << k
-        << " -- shared contexts require an identical physical read plan "
-           "on every call (see PersistentReadContext's class doc)";
-
-  auto run_chunk = [&](size_t ci) {
-    Resolver r{&cbufs[ci], &cslots[ci], 0};
-    auto it = d.build(ci, r);
-    body(ci, d.chunk_len(ci), it);
-  };
-
-  if (total == 0) {  // pure index: no I/O
-    parlay::parallel_for(0, nc, [&](size_t ci) { run_chunk(ci); }, 1);
-    return;
-  }
-
-  ctx.reader.StartRound();  // cheap: no ring/thread/fd churn
-
-  SimpleQueue<size_t> ready;
-  ready.SetSizeLimit(FILTER_BATCH_SIZE);
-
-  std::thread dispatcher([&] {
-    for (size_t ci = 0; ci < nc; ci++)
-      if (remaining[ci] == 0) ready.Push(ci);
-    for (size_t done = 0; done < total; done++) {
-      auto [buf, n, rid] = ctx.reader.Poll();
-      (void)n;
-      CHECK(buf != nullptr) << "delayed: short read";
-      const size_t ci = owner[rid];
-      cbufs[ci][rid - first[ci]] = buf;
-      if (--remaining[ci] == 0) ready.Push(ci);
-    }
-    ready.Close();
-  });
-
-  parlay::parallel_for(
-      0, compute_workers,
-      [&](size_t) {
-        while (true) {
-          auto [ci, code] = ready.Poll((size_t)0);
-          if (code == QueueCode::FINISH) break;
-          run_chunk(ci);
-          for (char* p : cbufs[ci])
-            if (p) ctx.reader.allocator.Free(p);
-        }
-      },
-      1);
-
-  dispatcher.join();
 }
 
 // ── terminals ────────────────────────────────────────────────────────────────
@@ -1178,20 +1037,18 @@ auto scan(const D& d, Monoid m) {
 // same shape of trade-off cut_source already accepts for boundary-straddling
 // slices.
 
-// I had claude write this up, but let's try to actually understand what's going
-// on here to make sure it implemented the logic I designed
+// One read pass counts the survivors in each chunk; the prefix sum of those
+// counts tells the returned filter_node where each chunk's survivors land.
 template <class D, class Pred>
 auto lazy_filter(const D& d, Pred pred) {
   const size_t nc = d.num_chunks();
-  std::vector<size_t> counts(
-      nc);  // this is the vector that will store the scans for later access
+  std::vector<size_t> counts(nc);  // survivors per chunk
   for_each_chunk(d, [&](size_t ci, size_t n, auto it) {
     size_t c = 0;
     for (size_t j = 0; j < n; j++, ++it)
       if (pred(*it)) c++;
     counts[ci] = c;
-  });  // for each chunk, get a counter that represents the number of surviving
-       // elements for that chunk
+  });
 
   auto offsets = std::make_shared<std::vector<size_t>>(nc + 1);
   size_t run = 0;
@@ -1200,122 +1057,7 @@ auto lazy_filter(const D& d, Pred pred) {
     run += counts[i];
   }
   (*offsets)[nc] = run;
-  // this is the scan array
-
-  // and we just return that. Huh.
   return filter_node<D, Pred>{d, pred, offsets, run};
-}
-
-namespace detail {
-// segmented_reduce's shared body: `bounds` (size num_segments+1, exclusive
-// prefix over D's own element indices, bounds[0]==0, bounds.back()==d.length())
-// partitions D into contiguous segments; returns one R per segment,
-// monoid-reduced over every element in that segment.  One streaming pass
-// regardless of how many segments there are or how many chunks a segment
-// spans: each chunk classifies every segment it touches as fully owned (no
-// other chunk can touch it -> written directly) or boundary (touches the
-// chunk's first or last element -> stashed per chunk index for an
-// O(n_chunks) sequential merge afterward, chaining through segments spanning
-// many consecutive chunks).  Same mechanism as ChunkSegmentedReduce,
-// generalized from a raw chunk_seq<T> to any composed delayed node (so a
-// preceding map/zip/etc. fuses into this one pass instead of paying a
-// separate read).  `run_pass(body)` is either the plain-reader or the
-// persistent-context for_each_chunk call -- factored out so both
-// segmented_reduce overloads share this boundary-merge logic verbatim.
-template <class D, class Monoid, class RunPass>
-parlay::sequence<typename D::value_type> segmented_reduce_generic(
-    const D& d, const parlay::sequence<size_t>& bounds, Monoid m,
-    RunPass&& run_pass) {
-  using R = typename D::value_type;
-  const size_t nc = d.num_chunks();
-  const size_t num_segments = bounds.size() - 1;
-
-  std::vector<size_t> chunk_start(nc + 1,
-                                  0);  // global element offset of chunk i
-  for (size_t i = 0; i < nc; i++)
-    chunk_start[i + 1] = chunk_start[i] + d.chunk_len(i);
-
-  parlay::sequence<R> out(num_segments, m.identity);
-  std::vector<std::vector<std::pair<size_t, R>>> boundary(nc);
-
-  run_pass([&](size_t ci, size_t n, auto it) {
-    if (n == 0) return;
-    const size_t global_start = chunk_start[ci];
-    const size_t global_end = global_start + n;
-
-    const size_t v_lo =
-        (size_t)(std::upper_bound(bounds.begin(), bounds.end(), global_start) -
-                 bounds.begin()) -
-        1;
-    const size_t v_hi = (size_t)(std::upper_bound(bounds.begin(), bounds.end(),
-                                                  global_end - 1) -
-                                 bounds.begin()) -
-                        1;
-
-    auto finalize = [&](size_t v, R val) {
-      const bool is_boundary = (v == v_lo && bounds[v_lo] < global_start) ||
-                               (v == v_hi && bounds[v_hi + 1] > global_end);
-      if (is_boundary)
-        boundary[ci].push_back({v, val});
-      else
-        out[v] = val;
-    };
-
-    size_t cur_v = v_lo;
-    R cur_val = m.identity;
-    for (size_t i = 0; i < n; i++) {
-      const size_t g = global_start + i;
-      while (g >= bounds[cur_v + 1]) {
-        finalize(cur_v, cur_val);
-        cur_v++;
-        cur_val = m.identity;
-      }
-      cur_val = m(cur_val, *it);
-      ++it;
-    }
-    finalize(cur_v, cur_val);
-  });
-
-  bool have_open = false;
-  size_t open_v = 0;
-  R open_val = m.identity;
-  for (size_t c = 0; c < nc; c++) {
-    for (auto& [v, val] : boundary[c]) {
-      if (have_open && v == open_v) {
-        open_val = m(open_val, val);
-      } else {
-        if (have_open) out[open_v] = open_val;
-        open_v = v;
-        open_val = val;
-        have_open = true;
-      }
-    }
-  }
-  if (have_open) out[open_v] = open_val;
-
-  return out;
-}
-}  // namespace detail
-
-template <class D, class Monoid>
-parlay::sequence<typename D::value_type> segmented_reduce(
-    const D& d, const parlay::sequence<size_t>& bounds, Monoid m,
-    size_t reader_threads = 10) {
-  return detail::segmented_reduce_generic(d, bounds, m, [&](auto&& body) {
-    for_each_chunk(d, std::forward<decltype(body)>(body), reader_threads);
-  });
-}
-
-// Persistent-context overload: see PersistentReadContext's class doc and the
-// context-aware for_each_chunk overload above for the reuse mechanism and its
-// same-read-plan contract.
-template <class D, class Monoid>
-parlay::sequence<typename D::value_type> segmented_reduce(
-    const D& d, const parlay::sequence<size_t>& bounds, Monoid m,
-    PersistentReadContext<D>& ctx) {
-  return detail::segmented_reduce_generic(d, bounds, m, [&](auto&& body) {
-    for_each_chunk(d, std::forward<decltype(body)>(body), ctx);
-  });
 }
 
 // force: materialize a delayed sequence to a real chunk_seq on SSD (one file
@@ -1399,7 +1141,7 @@ chunk_seq force(const D& d, const std::string& result_prefix) {
 }
 
 // filter: pack survivors (pred over the fused elements) into a dense chunk_seq.
-// Modeled on ChunkFilter — index-contiguous windows, per-chunk survivor
+// Modeled on filter — index-contiguous windows, per-chunk survivor
 // compaction, prefix sums, parallel scatter, dense CHUNK_SIZE packing with a
 // cross-window carry — but each chunk's elements come from walking the fused
 // node iterator, so preceding maps/zips fuse into this read pass.  Returns an

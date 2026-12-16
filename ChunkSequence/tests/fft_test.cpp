@@ -72,9 +72,9 @@ static bool check_fft(const std::string& label, size_t req_n) {
   const double tol = 1e-6 * (e.max_ref > 0 ? e.max_ref : 1.0);
   const bool ok = (e.err_oc <= tol) && (e.err_mem <= tol);
   std::cout << "  " << (ok ? "OK" : "FAIL") << " " << label
-            << ": req_n=" << req_n << " -> N=" << N << " (A=" << A
-            << " B=" << B << ")  out-of-core err=" << e.err_oc
-            << "  in-mem err=" << e.err_mem << "  tol=" << tol << "\n";
+            << ": req_n=" << req_n << " -> N=" << N << " (A=" << A << " B=" << B
+            << ")  out-of-core err=" << e.err_oc << "  in-mem err=" << e.err_mem
+            << "  tol=" << tol << "\n";
   return ok;
 }
 

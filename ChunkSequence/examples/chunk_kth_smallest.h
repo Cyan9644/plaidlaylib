@@ -9,7 +9,8 @@
 #include <functional>
 #include <random>
 
-#include "ChunkSequence/Primitives/secondary_primitives.h"
+#include "ChunkSequence/Primitives/internal/access.h"
+#include "ChunkSequence/Primitives/primitives.h"
 // parlay::internal::heap_tree comes in via <parlay/primitives.h> above; its
 // header has no include guard, so do NOT include it a second time here.
 #include "utils/file_utils.h"
@@ -86,7 +87,7 @@ T kth_smallest(chunk_seq& seq, long k, Less less1 = {}) {
   parlay::internal::heap_tree ss(seconds);
   auto key_fn = [&](T e) { return (size_t)ss.rank(e, less1); };
 
-  auto sums = plaid::ChunkHistogramByKey<T>(seq, sample_size + 1, key_fn);
+  auto sums = plaid::histogram_by_index<T>(seq, sample_size + 1, key_fn);
 
   // find which bucket k belongs in, and pack the keys in that bucket into next
   auto [offsets, total] = parlay::scan(sums);
@@ -168,7 +169,7 @@ T kth_smallest_fast(chunk_seq& seq, long k, Less less1 = {}) {
   parlay::internal::heap_tree ss(seconds);
   auto key_fn = [&](T e) { return (size_t)ss.rank(e, less1); };
 
-  auto sums = plaid::ChunkHistogramByKey<T>(seq, sample_size + 1, key_fn);
+  auto sums = plaid::histogram_by_index<T>(seq, sample_size + 1, key_fn);
 
   // find which bucket k belongs in, and pack the keys in that bucket into next
   auto [offsets, total] = parlay::scan(sums);

@@ -13,7 +13,7 @@
 
 // Correctness test for chunk_primes (chunk_primes.h, the out-of-core sieve
 // examples/primes.cpp drives), previously untested anywhere in
-// ChunkSequence/tests/ -- only the underlying ChunkFlatTabulate mechanism got
+// ChunkSequence/tests/ -- only the underlying flat_tabulate mechanism got
 // indirect coverage, via primitives_test.cpp's own hand-rolled sieve, never
 // chunk_primes's own code path (which additionally exercises in_mem_primes
 // for the small-prime list).
@@ -53,7 +53,7 @@ static bool check_primes(const std::string& label, size_t n) {
   std::vector<uint64_t> expected = sieve_primes(n);
 
   bool ok = (got.size() == expected.size()) &&
-           std::equal(got.begin(), got.end(), expected.begin());
+            std::equal(got.begin(), got.end(), expected.begin());
   std::cout << "  " << (ok ? "OK" : "FAIL") << " " << label << ": n=" << n
             << "  pi(n)=" << got.size() << " (expected " << expected.size()
             << ")\n";

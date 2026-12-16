@@ -39,9 +39,9 @@ inline parlay::sequence<long> in_mem_primes(long n) {
 }
 
 // **************************************************************
-// Out-of-core primes sieve via ChunkFlatTabulate.  Each 4 MB virtual chunk
+// Out-of-core primes sieve via flat_tabulate.  Each 4 MB virtual chunk
 // [start, end) is sieved independently against the small primes, and its
-// surviving indices are collected as uint64_t; ChunkFlatTabulate packs the
+// surviving indices are collected as uint64_t; flat_tabulate packs the
 // variable-length per-chunk lists into a dense, index-ordered chunk_seq.
 // **************************************************************
 inline chunk_seq chunk_primes(size_t n, const std::string& result_prefix) {
@@ -51,7 +51,7 @@ inline chunk_seq chunk_primes(size_t n, const std::string& result_prefix) {
 
   parlay::sequence<long> small = in_mem_primes(sqrt_n);
 
-  return plaid::ChunkFlatTabulate<uint64_t>(
+  return plaid::flat_tabulate<uint64_t>(
       n + 1, result_prefix, [&](size_t start, size_t end) {
         // Byte flags, not std::vector<bool>: the bit-packed form pays a
         // mask/shift on every strided mark and every survivor read, which

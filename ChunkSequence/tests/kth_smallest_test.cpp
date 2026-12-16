@@ -28,8 +28,8 @@ static void cleanup_prefix(const std::string& prefix) {
 // a DRAM reference), selects rank k with both plaid::kth_smallest and
 // plaid::kth_smallest_fast, and checks each against std::nth_element(k) on
 // the DRAM copy.  Since values are distinct, the k-th smallest is unique.
-static bool check_rank(const std::string& label, const std::vector<uint64_t>& shuffled,
-                       size_t k) {
+static bool check_rank(const std::string& label,
+                       const std::vector<uint64_t>& shuffled, size_t k) {
   const std::string prefix = "kth_test_in";
   const size_t n = shuffled.size();
   chunk_seq seq = plaid::tabulate<uint64_t>(
@@ -54,13 +54,13 @@ static bool check_rank(const std::string& label, const std::vector<uint64_t>& sh
   }
   if (got_fast != expected) {
     std::cout << "  FAIL " << label << " (kth_smallest_fast): n=" << n
-              << " k=" << k << " got=" << got_fast
-              << " expected=" << expected << "\n";
+              << " k=" << k << " got=" << got_fast << " expected=" << expected
+              << "\n";
     pass = false;
   }
   if (pass)
-    std::cout << "  OK " << label << ": n=" << n << " k=" << k
-              << " -> " << expected << "\n";
+    std::cout << "  OK " << label << ": n=" << n << " k=" << k << " -> "
+              << expected << "\n";
   return pass;
 }
 

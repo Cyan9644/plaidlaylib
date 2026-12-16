@@ -16,6 +16,8 @@
 //
 // Exits 0 iff every case passes for both solvers.
 
+#include "parlaylib-examples/bellman_ford.h"
+
 #include <unistd.h>
 
 #include <cstdint>
@@ -24,12 +26,10 @@
 #include <string>
 #include <vector>
 
-#include "absl/log/check.h"
-#include "parlay/primitives.h"
-
 #include "ChunkSequence/Primitives/chunk_seq.h"
 #include "ChunkSequence/examples/chunk_bellman_ford.h"
-#include "parlaylib-examples/bellman_ford.h"
+#include "absl/log/check.h"
+#include "parlay/primitives.h"
 #include "utils/file_utils.h"
 
 namespace {
@@ -76,13 +76,11 @@ bool run_case(const Case& c) {
 
   chunk_csr graph;
   graph.degree_scan = degree_scan;
-  graph.edges =
-      plaid::to_chunk_seq(parlay::to_sequence(flat), prefix);
+  graph.edges = plaid::to_chunk_seq(parlay::to_sequence(flat), prefix);
 
   // Same transpose adjacency, in DRAM, for the upstream reference.
-  auto WG = parlay::tabulate(n, [&](size_t v) {
-    return parlay::to_sequence(c.in_edges[v]);
-  });
+  auto WG = parlay::tabulate(
+      n, [&](size_t v) { return parlay::to_sequence(c.in_edges[v]); });
 
   const size_t start = 0;
   bool ok = true;
@@ -151,13 +149,12 @@ int main(int argc, char* argv[]) {
   std::vector<Case> cases;
 
   // Simple path 0 -> 1 -> 2 -> 3, weights 1, 2, 3.
-  cases.push_back(
-      {"path",
-       {/*v0*/ {},
-        /*v1*/ {{0, 1.0L}},
-        /*v2*/ {{1, 2.0L}},
-        /*v3*/ {{2, 3.0L}}},
-       {0.0L, 1.0L, 3.0L, 6.0L}});
+  cases.push_back({"path",
+                   {/*v0*/ {},
+                    /*v1*/ {{0, 1.0L}},
+                    /*v2*/ {{1, 2.0L}},
+                    /*v3*/ {{2, 3.0L}}},
+                   {0.0L, 1.0L, 3.0L, 6.0L}});
 
   // 0 -> 1 direct (w=5) vs 0 -> 2 -> 1 (w=1+1=2): the shortcut must win,
   // which requires at least 2 relaxation rounds.

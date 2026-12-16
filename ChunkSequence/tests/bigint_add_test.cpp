@@ -127,14 +127,8 @@ static void check(const std::string& name, const std::vector<digit>& a,
          "got " + vec_head(got) + " want " + vec_head(expected));
   cleanup_prefix("bta_out");
 
-  // out-of-core, un-fused (eager) — same result, materialized intermediates.
-  chunk_seq SE = plaid::ChunkBigIntAddEager(A, B, "bta_eager", extra_one);
-  const std::vector<digit> gote = materialize(SE);
-  report(name + " [out-of-core eager]", gote == expected,
-         "got " + vec_head(gote) + " want " + vec_head(expected));
   cleanup_prefix("bta_a");
   cleanup_prefix("bta_b");
-  cleanup_prefix("bta_eager");
 
   // in-memory reference
   parlay::sequence<digit> am(a.begin(), a.end());

@@ -1,22 +1,15 @@
-// sort.h -- the out-of-core sort/shuffle substrate.
+// sort.h -- sorting, grouping and shuffling.
 //
-//   process_inplace / process_inplace_budgeted   on-disk read/compute/write
-//                                                pipeline, in place over a
-//                                                sequence's own chunks
-//   ChunkOperation + apply<Op>                   named-operation front door
-//   count_sort / count_sort_by_key               distribute into per-bucket
-//                                                sequences via BucketWriter
-//   group_by_index / group_by_key                the bucketing used by sorts
-//   sample                                       pivot sampling probe
-//   primitive_quicksort                          per-bucket DRAM base sorter
-//   sample_sort                                  oversample -> heap_tree pivots
-//                                                -> group_by_index ->
-//                                                per-bucket sort -> flatten
-//   random_shuffle                               count-sort bucketing + per-
-//                                                bucket shuffle
+//   sample_sort                     sort a sequence of any size
+//   random_shuffle                  random permutation
+//   group_by_index / group_by_key   split into one sequence per bucket
+//   count_sort                      the same from (value, bucket) pairs
+//   process_inplace[_budgeted]      rewrite DRAM-sized sequences in place
+//   sort_inplace / apply<Op>        common uses of process_inplace
+//   sample                          random elements, for choosing pivots
 //
-// sample_sort sizes its buckets so each fits in DRAM, so the per-bucket step is
-// a single in-memory pass rather than a recursion.
+// All of these follow one shape: scatter into buckets small enough for DRAM,
+// process each bucket in DRAM, and concatenate the results.
 
 #ifndef PLAID_SORT_H
 #define PLAID_SORT_H
@@ -30,7 +23,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -48,7 +40,8 @@
 
 #include "ChunkSequence/Primitives/chunk_seq.h"
 #include "ChunkSequence/Primitives/delayed.h"
-#include "ChunkSequence/Primitives/secondary_primitives.h"
+#include "ChunkSequence/Primitives/internal/access.h"
+#include "ChunkSequence/Primitives/primitives.h"
 #include "absl/log/check.h"
 #include "configs.h"
 #include "parlay/parallel.h"
@@ -56,8 +49,6 @@
 
 // ============================================================================
 // process_inplace / sort_inplace
-//
-// (was ChunkSequence/Primitives/small_sequence_ops.h)
 // ============================================================================
 
 namespace plaid {
@@ -79,7 +70,7 @@ constexpr size_t kBucketPipelineStaggerUs = 5000;
 //
 // This is the general engine behind `sort_inplace` below; it is not
 // samplesort- or bucket-specific despite the common case of `seqs` being
-// samplesort/count_sort bucket outputs -- e.g. random_shuffle.h drives the
+// samplesort/count_sort bucket outputs -- e.g. random_shuffle drives the
 // same engine with a shuffle processor instead of a sort.
 //
 // Every parlay worker runs its own 3-stage pipeline over the sequence list
@@ -336,8 +327,7 @@ void process_inplace(chunk_seq& seq, Processor processor) {
   seq = std::move(tmp[0]);
 }
 
-// Env override: PROCESS_INPLACE_BUDGET_BYTES (same naming pattern as
-// sort_buckets.h's SORT_BUCKETS_BUDGET_BYTES). Default: *available* RAM / 4,
+// Env override: PROCESS_INPLACE_BUDGET_BYTES. Default: *available* RAM / 4,
 // not total installed RAM -- a fixed fraction of total RAM ignores whatever
 // an earlier pass in the same process already retained (e.g. random_shuffle's
 // two back-to-back methods, or repeated calls to sample_sort/Permutation),
@@ -365,10 +355,10 @@ inline constexpr size_t kProcessInplacePipelineMultiplier = 3;
 // Budget-checked, wave-batched process_inplace: instead of requiring every
 // sequence in `seqs` to already be pre-sized to fit DRAM (process_inplace's
 // assumption), greedily packs consecutive sequences into DRAM-budget-sized
-// "waves" (mirroring sort_buckets.h's wave-packing idea) and calls
+// "waves" and calls
 // process_inplace on one wave at a time -- so it is safe to call on a
-// chunk_seq/bucket list of arbitrary size. Unlike sort_buckets.h, each wave
-// is still processed via process_inplace, so write-back is in place over
+// chunk_seq/bucket list of arbitrary size. Each wave
+// is processed via process_inplace, so write-back is in place over
 // each sequence's own original chunks/files (no fresh-file rewrite).
 //
 // budget_bytes == 0 (the default) resolves via GetProcessInplaceBudgetBytes()
@@ -420,8 +410,8 @@ void process_inplace_budgeted(std::vector<chunk_seq>& seqs, Processor processor,
     CHECK(nb[lo] <= budget_bytes)
         << "process_inplace_budgeted: sequence " << lo << " alone is " << nb[lo]
         << " bytes, exceeding the " << budget_bytes
-        << "-byte effective wave budget (" << requested_bytes
-        << " requested / " << kProcessInplacePipelineMultiplier
+        << "-byte effective wave budget (" << requested_bytes << " requested / "
+        << kProcessInplacePipelineMultiplier
         << "x pipeline peak-RSS multiplier) -- raise "
            "PROCESS_INPLACE_BUDGET_BYTES to at least "
         << kProcessInplacePipelineMultiplier * nb[lo]
@@ -460,7 +450,7 @@ void sort_inplace(chunk_seq& seq, Less less = {}) {
 }
 
 // Sort each sequence in `seqs` in place on disk: the phase-2 base sorter for
-// external_samplesort's count_sort buckets.
+// sample_sort's buckets.
 template <typename T = uint64_t, typename Less = std::less<>>
 void sort_inplace(std::vector<chunk_seq>& seqs, Less less = {}) {
   process_inplace<T>(seqs, [&](size_t, T* buf, size_t nelem) {
@@ -472,8 +462,6 @@ void sort_inplace(std::vector<chunk_seq>& seqs, Less less = {}) {
 
 // ============================================================================
 // ChunkOperation + apply<Op>
-//
-// (was ChunkSequence/Primitives/operation.h)
 // ============================================================================
 
 namespace plaid {
@@ -494,7 +482,7 @@ enum class ChunkOperation { Sort, Shuffle };
 //   Op == Sort:    `less` is the comparator (default std::less<>); `seed` is
 //                  ignored.
 //   Op == Shuffle: `seed` seeds a parlay::random, forked per-bucket exactly
-//                  as Permutation::Run's processor does (random_shuffle.h);
+//                  as Permutation::Run's processor does;
 //                  `less` is ignored. Deterministic for a given seed,
 //                  regardless of how the DRAM budget happens to split `seqs`
 //                  into waves (process_inplace_budgeted translates each
@@ -530,111 +518,9 @@ void apply(chunk_seq& seq, Less less = {}, size_t seed = 0) {
 
 // ============================================================================
 // count_sort
-//
-// (was ChunkSequence/Primitives/count_sort.h)
 // ============================================================================
 
-// AI-Generated chunk count sort to get the samplesort running for testing
-// this was based on my original count_sort.h
-
 namespace plaid {
-
-/**
- * Keyed variant of count_sort: instead of consuming a precomputed,
- * chunk-parallel bucket-id sequence, the bucket for each element is computed
- * inline from its value via key_fn(value) -> bucket index.  This lets callers
- * skip materializing an id chunk_seq to disk entirely (no ChunkMap write pass,
- * no second read to route by it): the routing key is derived on the fly during
- * the single streaming pass over seq.  Reads one sequence instead of two.
- *
- * Bucket assignment is order-independent across chunks (the reader completes
- * chunks out of order), which is exactly what a counting sort into per-bucket
- * runs needs -- callers that require sorted output sort each bucket afterward.
- *
- * @tparam T       Element type stored in seq.
- * @tparam KeyFn   Callable T -> integral bucket index in [0, num_buckets).
- */
-template <typename T = uint64_t, typename KeyFn>
-void count_sort_by_key(const chunk_seq& seq, size_t num_buckets,
-                       std::vector<chunk_seq>& externalSequenceVector,
-                       KeyFn key_fn,
-                       const std::string& result_prefix = "bucket") {
-  CHECK(externalSequenceVector.size() == num_buckets)
-      << "count_sort_by_key: externalSequenceVector must be pre-sized to "
-         "num_buckets";
-  static_assert(CHUNK_SIZE % sizeof(T) == 0,
-                "sizeof(T) must divide CHUNK_SIZE for O_DIRECT alignment");
-  const size_t ept = CHUNK_SIZE / sizeof(T);
-  const size_t num_drives = GetSSDList().size();
-
-  std::vector<std::string> filenames(num_drives);
-  for (size_t d = 0; d < num_drives; d++) {
-    filenames[d] = GetFileName(result_prefix, d);
-    int fd = open(filenames[d].c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    SYSCALL(fd);
-    SYSCALL(close(fd));
-  }
-
-  UnorderedWriterConfig wcfg;
-  wcfg.num_threads = num_drives;
-  wcfg.io_uring_size = 32;
-  wcfg.queue_size = 64;
-  wcfg.num_files = num_drives;
-  UnorderedFileWriter<T> writer;
-  writer.Start(filenames, wcfg);
-
-  std::vector<T*> buffers(num_buckets);
-  std::vector<size_t> buffer_counters(num_buckets, 0);
-  for (size_t b = 0; b < num_buckets; b++) {
-    buffers[b] = (T*)aligned_alloc(O_DIRECT_MEMORY_ALIGNMENT, CHUNK_SIZE);
-    CHECK(buffers[b] != nullptr) << "count_sort_by_key: buffer alloc failed";
-  }
-
-  size_t slot = 0;
-  std::vector<size_t> drive_off(num_drives, 0);
-
-  auto flush = [&](size_t b) {
-    const size_t d = slot++ % num_drives;
-    const size_t base = drive_off[d];
-    drive_off[d] += CHUNK_SIZE;
-    const size_t used = buffer_counters[b];
-
-    if (used < ept) memset(buffers[b] + used, 0, (ept - used) * sizeof(T));
-    externalSequenceVector[b].chunks.push_back(
-        chunk{filenames[d], base, used * sizeof(T),
-              externalSequenceVector[b].chunks.size()});
-    writer.Push(std::shared_ptr<T>(buffers[b], free), ept, d, base);
-    buffers[b] = (T*)aligned_alloc(O_DIRECT_MEMORY_ALIGNMENT, CHUNK_SIZE);
-    CHECK(buffers[b] != nullptr) << "count_sort_by_key: buffer alloc failed";
-    buffer_counters[b] = 0;
-  };
-
-  // A single streaming reader over seq -- no co-indexed id sequence to match,
-  // so a plain ChunkSequenceReader suffices (cheaper than NReader's matcher).
-  ChunkSequenceReader<T> reader;
-  reader.PrepChunks(seq);
-  reader.Start(10, 32, 8);
-  while (true) {
-    auto [ptr, n, idx] = reader.Poll();
-    if (ptr == nullptr) break;  // sequence exhausted
-    for (size_t k = 0; k < n; k++) {
-      const size_t j = (size_t)key_fn(ptr[k]);
-      CHECK(j < num_buckets)
-          << "count_sort_by_key: bucket id " << j
-          << " out of range (num_buckets=" << num_buckets << ")";
-      buffers[j][buffer_counters[j]++] = ptr[k];
-      if (buffer_counters[j] == ept) flush(j);
-    }
-    reader.allocator.Free(ptr);
-  }
-
-  for (size_t b = 0; b < num_buckets; b++) {
-    if (buffer_counters[b] > 0) flush(b);
-    free(buffers[b]);
-  }
-
-  writer.Wait();
-}
 
 // disk_span spreads each bucket's output across disk_span independent
 // per-drive files instead of one (see BucketWriter's disk_span doc): default
@@ -649,7 +535,7 @@ void count_sort(const D& dseq, size_t num_buckets,
   using Pair = typename D::value_type;
   using T = typename Pair::first_type;
   CHECK(externalSequenceVector.size() == num_buckets)
-      << "count_sort_bucketed: externalSequenceVector must be pre-sized "
+      << "count_sort: externalSequenceVector must be pre-sized "
          "to num_buckets";
   static_assert(CHUNK_SIZE % sizeof(T) == 0,
                 "sizeof(T) must divide CHUNK_SIZE for O_DIRECT alignment");
@@ -707,7 +593,7 @@ void count_sort(const D& dseq, size_t num_buckets,
                 ++it;
                 const size_t b = (size_t)pr.second;
                 CHECK(b < num_buckets)
-                    << "count_sort_bucketed: bucket id " << b
+                    << "count_sort: bucket id " << b
                     << " out of range (num_buckets=" << num_buckets << ")";
                 const size_t si = w * num_buckets + b;
                 buf[si][fill[si]++] = pr.first;
@@ -753,24 +639,10 @@ void count_sort(const D& dseq, size_t num_buckets,
   }
 }
 
-inline chunk_seq fuse(const std::vector<chunk_seq>& externalSequenceVector) {
-  chunk_seq result;
-  size_t idx = 0;
-  for (const chunk_seq& bucket : externalSequenceVector)
-    for (const chunk& c : bucket.chunks) {
-      chunk cc = c;
-      cc.index = idx++;
-      result.chunks.push_back(cc);
-    }
-  return result;
-}
-
 }  // namespace plaid
 
 // ============================================================================
 // group_by_index / group_by_key
-//
-// (was ChunkSequence/Primitives/group_by.h)
 // ============================================================================
 
 namespace plaid {
@@ -779,27 +651,19 @@ namespace plaid {
  * Split `seq` into `num_buckets` output chunk_seqs in a SINGLE streaming read
  * pass: every element is routed to bucket `key_fn(elem)`.
  *
- * This is the bucketed-writer version of the grouping, sharing its buffering
- * substrate with count_sort's disk_span-aware overload
- * (Primitives/count_sort.h): each (worker, bucket) pair gets a small
- * SAMPLE_SORT_BUCKET_SIZE (4 KiB) staging buffer, via bucket_allocator, that
- * drains through a BucketWriter (Primitives/bucketed_file_writer.h) once
- * full. Peak DRAM is therefore ~num_workers * num_buckets *
- * SAMPLE_SORT_BUCKET_SIZE, independent of CHUNK_SIZE -- so this stays
- * feasible even when num_buckets grows with n (e.g. sample_sort's
- * ~n/2^27 buckets). For a small, FIXED bucket count (a handful, e.g. a
- * quickhull-style 2-3-way split), group_by_index_partition_small below
- * trades that scaling away for a simpler, lock-free full-CHUNK_SIZE buffer
- * per (worker, bucket) -- cheaper per element, but its memory is
- * num_workers * num_buckets * CHUNK_SIZE, which only stays small when
- * num_buckets does.
+ * Each (worker, bucket) pair gets a SAMPLE_SORT_BUCKET_SIZE (4 KiB) staging
+ * buffer that drains through a BucketWriter once full.  Peak DRAM is therefore
+ * ~num_workers * num_buckets * 4 KiB, independent of CHUNK_SIZE, so this stays
+ * feasible even when num_buckets grows with n (as in sample_sort).  For a
+ * handful of buckets, partition() is cheaper per element: it stages full chunks
+ * per (worker, bucket) instead.
  *
  * Each bucket gets one file, placed by GetFileName(prefix, bucket_index) --
  * i.e. bucket_index % num_drives, so buckets spread across every drive
  * whenever num_buckets > num_drives (the common case here).
  *
  * INVARIANT: each returned bucket is index-ordered and dense-except-last,
- * exactly like ChunkPartition's / ChunkFilter's output. Buckets are returned
+ * exactly like partition's / filter's output. Buckets are returned
  * SEPARATELY on purpose: do NOT concatenate them into one sequence -- that
  * would drop each bucket's trailing partial chunk into the middle of the
  * sequence, breaking the delayed layer's ELEMS_PER_CHUNK grid (zip alignment)
@@ -812,7 +676,7 @@ namespace plaid {
  *
  * All buckets' `key_fn` must return a value in [0, num_buckets); a value
  * outside that range is a CHECK failure, not a silent drop, matching
- * ChunkPartition's no-PARTITION_DROP-style-sentinel contract (this is pure
+ * partition's no-PARTITION_DROP-style-sentinel contract (this is pure
  * grouping, not filtering).
  *
  * @tparam T     Element type stored in seq.
@@ -840,7 +704,7 @@ std::vector<chunk_seq> group_by_index(const chunk_seq& seq, size_t num_buckets,
   // silently returns 0 on any thread the scheduler never adopted.  So the
   // writer's I/O threads run as parlay tasks (never plain std::threads), and
   // the scatter is capped to P - kWriterIoThreads workers below to avoid
-  // oversubscribing the shared pool (see count_sort.h's identical note).
+  // oversubscribing the shared pool (see count_sort's identical note).
   CHECK(parlay::num_workers() > kWriterIoThreads)
       << "group_by_index: need > " << kWriterIoThreads << " parlay workers";
   const size_t scatter_workers = parlay::num_workers() - kWriterIoThreads;
@@ -927,12 +791,12 @@ std::vector<chunk_seq> group_by_index(const chunk_seq& seq, size_t num_buckets,
 /**
  * Group `seq` by an arbitrary key `key_of(elem)`, approximated via
  * `bucket = hash(key_of(elem)) % num_buckets` — the same hash-bucket
- * convention count_sort_by_key/unique.h already use, NOT parlaylib's
+ * convention unique (examples/chunk_unique.h) uses, NOT parlaylib's
  * group_by_key (which returns exactly one entry per distinct key via a
  * hash-based collect_reduce_sparse).  Two distinct keys MAY collide into the
  * same output bucket here; callers that need every distinct key isolated
  * must pick num_buckets large enough to make collisions acceptable for their
- * use, or post-process a bucket further (e.g. unique.h's own in-memory
+ * use, or post-process a bucket further (e.g. unique's own in-memory
  * std::unique finishing pass per bucket).  Implemented by composing the
  * hash-mod key function and forwarding straight to group_by_index (see its
  * doc for the ordering/no-drop/no-concatenate invariants, which apply
@@ -958,8 +822,6 @@ std::vector<chunk_seq> group_by_key(const chunk_seq& seq, size_t num_buckets,
 
 // ============================================================================
 // sample -- pivot sampling probe
-//
-// (was ChunkSequence/Primitives/sample.h)
 // ============================================================================
 
 namespace plaid {
@@ -984,76 +846,17 @@ parlay::sequence<T> sample(const chunk_seq& seq, size_t number_elements) {
 }  // namespace plaid
 
 // ============================================================================
-// primitive_quicksort -- per-bucket DRAM base sorter
-//
-// (was ChunkSequence/Primitives/primitive_quicksort.h)
-// ============================================================================
-
-// primitive_quicksort — the per-bucket base sorter for external_samplesort.
-//
-// external_samplesort now sizes its buckets (via num_samples) so that each one
-// is small enough to fit in DRAM, exactly as peter_samplesort.h does: pick the
-// pivot/sample count so every bucket lands under the memory budget, then sort
-// each bucket with a single in-memory pass.  There is therefore no on-disk
-// partitioning or recursion here — this is a single sorting pass: read the
-// bucket into DRAM, sort it with the in-memory sorter, and write it back.
-//
-// (The previous version implemented a full out-of-core three-way quicksort on
-// the standardized reader/writer to handle buckets that did not fit; that job
-// now belongs to the sampling level, so this collapses to just the base case.)
-
-namespace plaid {}  // namespace plaid
-
-// ============================================================================
 // sample_sort
-//
-// (was ChunkSequence/Primitives/_sample_sort_tmp.h)
 // ============================================================================
-
-// CLAUDE'S ssPhaseTimer IS NO LONGER NECESSARY, USE ug PETER'S TIMER
 
 namespace plaid {
 
-struct SsPhaseTimer {
-  using Clock = std::chrono::steady_clock;
-  bool on;
-  std::string tag;
-  Clock::time_point last, start;
-  std::vector<std::pair<std::string, double>> phases;
-  explicit SsPhaseTimer(const char* t)
-      : on(std::getenv("SS_PHASE_TIMING") != nullptr),
-        tag(t),
-        last(Clock::now()),
-        start(last) {}
-  void mark(const char* name) {
-    if (!on) return;
-    auto now = Clock::now();
-    double s = std::chrono::duration<double>(now - last).count();
-    double tot = std::chrono::duration<double>(now - start).count();
-    std::fprintf(stderr, "[ss %-3s] %-22s %8.4f s   (cum %8.4f s)\n",
-                 tag.c_str(), name, s, tot);
-    phases.emplace_back(name, s);
-    last = now;
-  }
-  ~SsPhaseTimer() {
-    if (!on || tag != "0" || phases.empty()) return;
-    double tot = std::chrono::duration<double>(Clock::now() - start).count();
-    std::string line = "SSPHASE," + tag;
-    for (auto& p : phases)
-      line += "," + p.first + "=" + std::to_string(p.second);
-    line += ",total=" + std::to_string(tot);
-    std::fprintf(stdout, "%s\n", line.c_str());
-    std::fflush(stdout);
-  }
-};
-
-// samplesort implementation with primitives
-
+// Oversample to pick pivots, scatter into buckets small enough for DRAM, sort
+// each bucket in place, and concatenate.
 template <typename T, typename Less = std::less<>>
 chunk_seq sample_sort(chunk_seq& seq, Less less1 = {}) {
   static std::atomic<size_t> ss_counter{0};
   const std::string tag = std::to_string(ss_counter++);
-  SsPhaseTimer _pt(tag.c_str());
 
   size_t n = 0;
   for (size_t r = 0; r < seq.chunks.size(); r++) {
@@ -1064,19 +867,14 @@ chunk_seq sample_sort(chunk_seq& seq, Less less1 = {}) {
 
   size_t min_sample_size =
       std::max(1UL, 4 * parlay::num_workers() * filer / MAIN_MEMORY_SIZE);
-  // size_t max_sample_size = std::max(1UL, std::min(n / sizeof(T), filer /
-  // O_DIRECT_MULTIPLE));
   size_t max_sample_size =
       std::max(1UL, std::min(n, filer / O_DIRECT_MULTIPLE));
   size_t num_samples =
       std::max(std::min(filer / (1UL << 27), max_sample_size), min_sample_size);
-  _pt.mark("size/params");
 
   if (n < num_samples) {
     auto i = plaid::materialize<T>(seq);
-    _pt.mark("base:materialize");
     parlay::sort_inplace(i);
-    _pt.mark("base:sort");
 
     return plaid::to_chunk_seq(i, "ss_base_" + tag);
   }
@@ -1084,8 +882,6 @@ chunk_seq sample_sort(chunk_seq& seq, Less less1 = {}) {
   int over = 8;
 
   auto pivots = plaid::sample<T>(seq, sample_size * over);
-
-  _pt.mark("sample:probe");
 
   pivots = parlay::sort(pivots, less1);
   pivots =
@@ -1099,18 +895,14 @@ chunk_seq sample_sort(chunk_seq& seq, Less less1 = {}) {
                        [&](size_t i) { seconds[i] = pivots[i]; });
 
   parlay::internal::heap_tree ss(seconds);
-  _pt.mark("sample:pivots/heap");
 
   std::vector<chunk_seq> externalSequenceVector =
       plaid::group_by_index<T>(seq, num_buckets, "ss_bucket_" + tag,
                                [&](T e) { return ss.rank(e, less1); });
-  _pt.mark("group_by_index");
 
   plaid::apply<ChunkOperation::Sort, T>(externalSequenceVector, less1);
-  _pt.mark("bucket_sort");
 
   auto result = plaid::flatten(externalSequenceVector);
-  _pt.mark("flatten");
   return result;
 }
 
@@ -1118,167 +910,10 @@ chunk_seq sample_sort(chunk_seq& seq, Less less1 = {}) {
 
 // ============================================================================
 // random_shuffle
-//
-// (was ChunkSequence/Primitives/random_shuffle.h)
 // ============================================================================
 
-#ifndef DRAM_SIZE
-#define DRAM_SIZE ((size_t)500 * 1024 * 1024 * 1024)
-#endif
-// this is a bucketing method to randomly shuffle data to SSD and return the new
-// sequence this particular method uses the high-level abstractions so that we
-// can compare the performance against a low-level reader/writer paradigm
-template <typename T>
-chunk_seq random_shuffle_method(chunk_seq& seq,
-                                const std::string& prefix = "rs") {
-  // parlay::sequence<chunk_seq>
-
-  namespace d = plaid::delayed;
-  parlay::random_generator gen;
-
-  static std::atomic<size_t> ss_counter{0};
-  const std::string tag = std::to_string(ss_counter++);
-  // SsPhaseTimer _pt(tag.c_str());
-  size_t n = 0;
-  for (size_t r = 0; r < seq.chunks.size(); r++) {
-    n += seq.chunks[r].used;
-  }
-  size_t filer = n;
-  n /= sizeof(T);
-
-  size_t min_sample_size = std::max(
-      1UL,
-      4 * parlay::num_workers() * filer / AvailablePhysicalMemoryBytes());
-  // size_t max_sample_size = std::max(1UL, std::min(n / sizeof(T), filer /
-  // O_DIRECT_MULTIPLE));
-  size_t max_sample_size =
-      std::max(1UL, std::min(n, filer / O_DIRECT_MULTIPLE));
-  size_t num_samples =
-      std::max(std::min(filer / (1UL << 27), max_sample_size), min_sample_size);
-  // no rounding up to 2^k-1 here: that is a samplesort heap_tree (pivot tree)
-  // artifact, and a shuffle has no pivot tree -- it just costs extra buckets,
-  // i.e. extra files and smaller writes
-  if (n < num_samples) {
-    auto par = plaid::materialize<T>(seq);
-    par = parlay::random_shuffle(par);
-
-    // return plaid::to_chunk_seq(par, "random_base_" + tag "_" +
-    // std::to_string(i));
-    return plaid::to_chunk_seq(par, prefix + "_base_" + tag);
-  }
-  auto num_buckets = num_samples + 1;
-
-  std::vector<chunk_seq> externalSequenceVector(num_buckets);
-
-  // auto ids =
-  // plaid::delayed::map(plaid::delayed::delay<T>(seq),[&](T
-  // o, size_t r){
-  //    parlay::random_generator gen;
-  //   std::uniform_int_distribution<long> dis(0, num_buckets-1);
-  //     auto g = gen[r];
-  //     return std::pair<T, size_t>{o, (size_t)dis(g)};
-  // });
-
-  auto src = plaid::delayed::delay<T>(seq);
-  auto ids = plaid::delayed::map(
-      d::zip(src, plaid::delayed::tabulate(src.length(),
-                                           [](size_t i) { return i; })),
-      [&, num_buckets](const std::pair<T, size_t>& e) {
-        auto g = gen[e.second];
-        std::uniform_int_distribution<size_t> dis(0, num_buckets - 1);
-        return std::pair<T, size_t>{e.first, dis(g)};
-      });
-
-  // plaid::inplace_bucket_sort(seq, ids,
-  // externalSequenceVector,"random_bucket_" + tag);
-
-  plaid::count_sort(ids, num_buckets, externalSequenceVector,
-                    prefix + "_bucket_" + tag);
-  // Less less = //we want this less function to allow us to sort by chunk
-  // filename
-
-  // parlay::sort_inplace(seq2.chunks, less);
-
-  // std::vector<size_t> bucket_indices(num_buckets);
-  // //bucket-wise shuffle
-  // //issue: we need to actually find where each bucket begins and ends. This
-  // same logic could be used for samplesort std::string store_filename =
-  // seq2.chunks[0].filename; uint32_t index = 0; for(size_t j = 1; j <
-  // seq2.chunks.size(); j++){
-
-  //   if(seq2.chunks[j].filename != store_filename){
-  //     bucket_indices[index++] = j-1;
-  //     store_filename = seq2.chunks[j].filename;
-  //   }
-  // }
-  // bucket_indices[index+1] = seq2.chunks.size(); //fill in the last index
-  // since it won't be filled in the loop because it had the last filename
-
-  // we know here that each bucket has its own filename and therefore cannot
-  // have bled into another chunk, so we don't need to cut by indices, and the
-  // count sort's chunks can be shuffled in place
-  //  auto seed = 42;
-  // parlay::random rng(seed);
-  // plaid::process_buckets_inplace<T>(externalSequenceVector,[&](size_t
-  // b, T* buf, size_t nelem){
-  //     auto shuffled = parlay::random_shuffle(parlay::make_slice(buf, buf +
-  //     nelem),rng.fork(b)); std::memcpy(buf, shuffled.data(), nelem *
-  //     sizeof(T));
-  // });
-
-  // we know here that each bucket has its own filename and therefore cannot
-  // have bled into another chunk, so we don't need to cut by indices
-  //  auto new_seq = plaid::delayed::cut_by_chunk(seq,
-  //  bucket_indices[i], bucket_indices[i+1]); auto parlay_seq =
-  //  plaid::materialize(new_seq); parlay_seq =
-  //  parlay::random_shuffle(parlay_seq); externalSequenceVector[i] =
-  //  plaid::to_chunk_seq(parlay_seq); auto parlay_seq =
-  //  plaid::sequential_materialize<T>(externalSequenceVector[i]);
-  //  parlay_seq = parlay::random_shuffle(parlay_seq);
-  //  externalSequenceVector[i]= plaid::to_chunk_seq(parlay_seq,
-  //  prefix + "_out_" + tag +  "_" + std::to_string(i));
-  //    });
-  auto seed = 42;
-  parlay::random rng(seed);
-  plaid::process_inplace_budgeted<T>(
-      externalSequenceVector, [&](size_t b, T* buf, size_t nelem) {
-        auto shuffled = parlay::random_shuffle(
-            parlay::make_slice(buf, buf + nelem), rng.fork(b));
-        std::memcpy(buf, shuffled.data(), nelem * sizeof(T));
-      });
-
-  //     //filenames are now contiguously ordered
-
-  // //     //chunks are now in sorted order, so we just need to read the entire
-  // bucket (everything up to our current filename) into memory and shuffle the
-  // contents
-
-  return plaid::flatten(externalSequenceVector);
-  //   std::uniform_int_distribution<long> dis(0, n-1);
-  //   auto locals = RemoveWorker<T>(seq, /*reader_threads=*/10,
-  //     [&, num_buckets, epct](ChunkSequenceReader<T>& reader) {
-  //         while (true) {
-  //             auto [ptr, m, idx] = reader.Poll();
-  //             if (ptr == nullptr) break;
-  //             for (size_t j = 0; j < m; j++) {
-  //                 if (pred(ptr[j])) {
-  //                     best = std::min(best, idx * epct + j);
-  //                     break;  // first match in this chunk is its smallest
-  //                     index
-  //                 }
-  //             }
-  //             reader.allocator.Free(ptr);
-  //         }
-  //         return best;
-  //     });
-  // parlay::parallel_for(0, num_buckets, [&]{
-
-  // });
-}
-
-//
-// Permutation — originally written by Peter Li, ported to the chunk_seq
-// interface by claude
+// Permutation was originally written by Peter Li and is ported here to the
+// chunk_seq interface.
 
 namespace plaid {
 
@@ -1301,9 +936,9 @@ class Permutation {
     }
     // FIXME: assuming no bucket is skewed to the point where it is 3 times the
     // average size
-    size_t min_sample_size = std::max(
-        1UL, 4 * parlay::num_workers() * file_size /
-                 AvailablePhysicalMemoryBytes());
+    size_t min_sample_size =
+        std::max(1UL, 4 * parlay::num_workers() * file_size /
+                          AvailablePhysicalMemoryBytes());
     // bucket count cannot exceed the number of elements; it should also not
     // result in very tiny files
     size_t max_sample_size = std::max(
@@ -1383,108 +1018,17 @@ class Permutation {
   }
 };
 
+/**
+ * Randomly permute a sequence, as parlay::random_shuffle.  The default seed
+ * reproduces the same permutation on every run.
+ */
+template <typename T = uint64_t>
+chunk_seq random_shuffle(const chunk_seq& seq,
+                         const std::string& result_prefix = "perm",
+                         size_t seed = 0) {
+  return Permutation<T>{}.Permute(seq, result_prefix, seed);
+}
+
 }  // namespace plaid
-
-// //this is the version of random shuffle that does not rely on primitives, and
-// is therefore the official version for the library
-// //one interesting comparison that we can draw later is how this performs
-// relative to template <typename T, typename Less = std::less<>>> chunk_seq
-// random_shuffle(chunk_seq& seq) {
-// // static std::atomic<size_t> ss_counter{0};
-// // const std::string tag = std::to_string(ss_counter++);
-
-// size_t n = 0;
-//   for(size_t r = 0; r < seq.chunks.size(); r++){
-// n+= seq.chunks[r].used;
-//   }
-//   size_t filer= n;
-//   n/=sizeof(T);
-
-//    size_t min_sample_size = std::max(1UL, 4 * parlay::num_workers() * filer/
-//    DRAM_SIZE);
-
-// size_t max_sample_size = std::max(1UL, std::min(n, filer /
-// O_DIRECT_MULTIPLE));
-//   size_t num_samples = std::max(std::min(filer / (1UL << 27),
-//   max_sample_size), min_sample_size);
-// unsigned int sample_size = std::max<size_t>(1, num_samples);
-// size_t num_buckets = sample_size + 1;
-// parlay::random_generator gen;
-// std::uniform_int_distribution<long> dis(0, num_buckets); //random generation
-// for random bucketing
-
-// parlay::internal::heap_tree ss(seconds);
-
-// std::vector<std::vector<T>> buffers[NUM_SSDS]; //buffer list
-// auto remove_from_queue = plaid::RemoveWorker<T>(seq,
-// /*reader_threads=*/10, [&](ChunkSequenceReader<T>& reader, size_t i){
-
-//     while(true){
-
-//         //poll once; this thread will continue and keep polling until it
-//         blocks, which means there's nothing left in the queue auto [ptr,
-//         size,index ] = reader.Poll(); buffers[i] =
-//         aligned_alloc(O_DIRECT_MEMORY_ALIGNMENT, CHUNK_SIZE);
-
-//         if(ptr == nullptr) break; //the null should apply to all threads and
-//         the poll itself is threadsafe
-//         // for(size_t k=0; k <size; k++){
-//         //     buffers[i][k] = pt
-
-//         // }
-
-//         //now we want to directly assign a random bucket to each of the
-//         elements memcpy(buffers[i], ptr, size);
-
-//         auto ids = parlay::map(buffers[i], [&](size_t i){
-
-//           return dis(gen[i]); //return a random bucket ID
-//         });
-
-//         //now we have a sequence of values and their bucket IDs, so we need
-//         to add these to per-file buckets that will be written
-//         //once full. This is a little bit tricky
-//         //it will need to build an external (chunk) sequence and return it to
-//         the caller because we need to act on its data later on
-
-//         reader.allocator.Free(ptr); //need to free ptr to allow more reads to
-//         be polled
-//     }
-//     //post-loop, we assume that all data is on SSDs in their proper buckets,
-//     which means we just need to read in and randomize these buckets
-//     internally
-//     //we're also assuming that we have a new external sequence seq2 which has
-//     the new data
-//     //we have no idea what the ordering of the chunks is on SSD right now in
-//     terms of files, but we know that each bucket is represented by a single
-//     file
-//     //the good news is that we can sort the chunk headers by filename to get
-//     the data to read in and shuffle
-//     //we're also making the assumption that each individual bucket can fit in
-//     main memory, which is not so crazy
-
-//     Less less = //we want this less function to allow us to sort by chunk
-//     filename
-
-//     parlay::sort_inplace(seq2.chunks, less);
-
-//     //chunks are now in sorted order, so we just need to read the entire
-//     bucket (everything up to our current filename) into memory and shuffle
-//     the contents
-
-//     //probably we can get the filenames returned from the bucketing step, but
-//     just in case we can't int i = 0; size_t counter = 0; while(i <
-//     num_buckets){
-//       std::string current_filename = seq.chunks[counter].filename;
-//       while(counter < seq.chunks.size() && seq.chunks[counter].filename ==
-//       current_filename){
-//         counter++;
-//       }
-
-//     }
-//     return remove;
-// });
-
-// }
 
 #endif  // PLAID_SORT_H

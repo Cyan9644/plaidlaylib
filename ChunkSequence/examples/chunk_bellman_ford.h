@@ -1,3 +1,18 @@
+// chunk_bellman_ford.h -- an algorithm the general primitives do NOT handle
+// well, and the special primitive that fixes it.
+//
+//   external_bellman_ford        Parlay's algorithm, translated directly.  Each
+//                                round reads every vertex's edge list with its
+//                                own small read, so it is correct but very
+//                                slow.
+//   external_bellman_ford_fast   the same algorithm on segmented_reduce
+//                                (helper/segmented_reduce.h), which does a
+//                                whole round as one streaming pass over the
+//                                edges.
+
+#ifndef CHUNK_BELLMAN_FORD_H
+#define CHUNK_BELLMAN_FORD_H
+
 #include <parlay/io.h>
 #include <parlay/primitives.h>
 #include <parlay/sequence.h>
@@ -7,6 +22,7 @@
 
 #include "ChunkSequence/Primitives/delayed.h"
 #include "ChunkSequence/helper/external_compressed_sparse_row.h"
+#include "ChunkSequence/helper/segmented_reduce.h"
 
 // **************************************************************
 // Parallel Bellman Ford
@@ -47,23 +63,21 @@ parlay::sequence<weight> external_bellman_ford(chunk_csr& graph, vertex start,
       std::max<size_t>(1, parlay::num_workers()));
 
   for (size_t i = 0; i < n; i++) {
-    auto pass = parlay::tabulate(
-        n,
-        [&](size_t v) {
-          // this is not actually a complete delay operation, it just prevents
-          // the cut from writing back intermediates
-          auto& ctx = ctxs[parlay::worker_id()];
-          auto adjacent = plaid::delayed::sequential_materialize(
-              plaid::delayed::cut<weighted_edge>(F, N[v], N[v + 1]),
-              ctx);  // get the adjacency list for this vertex
-          return parlay::reduce(parlay::delayed_tabulate(
-                                    adjacent.size(),
-                                    [&](size_t e) {
-                                      return d[adjacent[e].connecting_vertex] +
-                                             adjacent[e].edge_weight;
-                                    }),
-                                parlay::minimum<long double>());
-        });
+    auto pass = parlay::tabulate(n, [&](size_t v) {
+      // this is not actually a complete delay operation, it just prevents
+      // the cut from writing back intermediates
+      auto& ctx = ctxs[parlay::worker_id()];
+      auto adjacent = plaid::delayed::sequential_materialize(
+          plaid::delayed::cut<weighted_edge>(F, N[v], N[v + 1]),
+          ctx);  // get the adjacency list for this vertex
+      return parlay::reduce(
+          parlay::delayed_tabulate(adjacent.size(),
+                                   [&](size_t e) {
+                                     return d[adjacent[e].connecting_vertex] +
+                                            adjacent[e].edge_weight;
+                                   }),
+          parlay::minimum<long double>());
+    });
 
     pass[start] = 0;
 
@@ -141,8 +155,8 @@ parlay::sequence<weight> external_bellman_ford_fast(
 
   size_t i = 0;
   for (; i < n; i++) {
-    auto pass = plaid::delayed::segmented_reduce(
-        per_edge, graph.degree_scan, MinDistMonoid{}, ctx);
+    auto pass = plaid::delayed::segmented_reduce(per_edge, graph.degree_scan,
+                                                 MinDistMonoid{}, ctx);
 
     pass[start] = 0;
 
@@ -156,3 +170,5 @@ parlay::sequence<weight> external_bellman_ford_fast(
   if (rounds_out) *rounds_out = i;
   return parlay::sequence<weight>();
 }
+
+#endif  // CHUNK_BELLMAN_FORD_H

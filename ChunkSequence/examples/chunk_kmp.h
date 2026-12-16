@@ -58,7 +58,7 @@ inline void KmpScanChunk(const CharT* text, long n_b, const CharT* overlap,
  * sequential within a block) and chunks are processed in parallel — the
  * out-of-core analogue of parlaylib's block-parallel KMP example.  A match
  * starting in chunk k can extend up to m-1 chars into chunk k+1, so this is a
- * thin ChunkFlatMap (chunk_flat_map.h) body with a forward halo of m-1: the
+ * thin flat_map body with a forward halo of m-1: the
  * engine supplies the next chunk's head (from the in-batch neighbor, or a
  * small seam read at batch boundaries) and packs the emitted positions.
  *
@@ -89,7 +89,7 @@ chunk_seq ChunkKmp(const chunk_seq& seq, const std::string& result_prefix,
     if ((*pat)[l + 1] == (*pat)[r]) (*failure)[r] = ++l;
   }
 
-  return ChunkFlatMap<CharT, uint64_t>(
+  return plaid::flat_map<CharT, uint64_t>(
       seq, result_prefix, /*halo=*/(size_t)(m - 1),
       [pat, failure, m](const CharT* text, size_t n, uint64_t gpos,
                         const CharT* halo, size_t halo_n) {

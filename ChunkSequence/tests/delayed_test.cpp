@@ -1,5 +1,5 @@
 // Correctness test for the block-delayed ChunkSequence primitives
-// (ChunkSequence/chunk_delayed.h).
+// (ChunkSequence/Primitives/delayed.h).
 //
 // Verifies that the lazy/fused delayed pipeline produces exactly the same
 // result as a plain serial reference over a std::vector — for map, reduce,
@@ -26,7 +26,8 @@
 #include <vector>
 
 #include "ChunkSequence/Primitives/chunk_seq.h"
-#include "ChunkSequence/Primitives/secondary_primitives.h"
+#include "ChunkSequence/Primitives/primitives.h"
+#include "ChunkSequence/helper/segmented_reduce.h"
 #include "absl/log/check.h"
 #include "parlay/primitives.h"
 #include "utils/file_utils.h"

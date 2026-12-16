@@ -41,7 +41,7 @@
 #include <vector>
 
 #include "ChunkSequence/Primitives/chunk_seq.h"
-#include "ChunkSequence/Primitives/secondary_primitives.h"
+#include "ChunkSequence/Primitives/primitives.h"
 #include "absl/log/check.h"
 #include "parlay/primitives.h"
 #include "utils/file_utils.h"

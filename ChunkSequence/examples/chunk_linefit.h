@@ -1,69 +1,58 @@
-#ifndef EXTERNAL_LINEFIT_H
-#define EXTERNAL_LINEFIT_H
-#include <parlay/delayed.h>
+// chunk_linefit.h -- least-squares line fit, the simplest example of a Parlay
+// program carried over unchanged.  Compare with parlaylib's examples/linefit.h:
+// the body is the same, with parlay:: replaced by plaid::delayed::.
+
+#ifndef CHUNK_LINEFIT_H
+#define CHUNK_LINEFIT_H
+
 #include <parlay/primitives.h>
 
 #include <utility>
 
 #include "ChunkSequence/Primitives/chunk_seq.h"
 #include "ChunkSequence/Primitives/delayed.h"
+#include "ChunkSequence/Primitives/internal/engine.h"
 
 namespace plaid {
 
 using point = std::pair<double, double>;
 
+// an associative operator that adds two points elementwise
 auto f = [](point a, point b) {
   return point{a.first + b.first, a.second + b.second};
 };
 auto add_points = parlay::binary_op(f, point(0, 0));
 
-// we assume that x and y are the same length and type of chunk_seq
-// okay, delaying is not that obvious here so I'll write some comments to
-// explain
+// Fit a line to the points (x[i], y[i]), returning {intercept, slope}.
+// x and y are sequences of doubles of equal length.
 auto linefit(const chunk_seq& x, const chunk_seq& y) {
-  // this function is intended to fit a set of points to a line
   size_t n = plaid::get_used_bytes(x) / sizeof(double);
-  // find number of elements (point pairs). This should apply for both sequences
-  // because they're of the same underlying type and each x must have a y
 
-  // zip the two external sequences into a single external sequence, accessed
-  // delayed so that we don't instantiate the entire sequence on disk I don't
-  // really know what casting to delayed::delay doeos here
-  auto zipper = plaid::delayed::zip(plaid::delayed::delay<double>(x),
+  // View the two sequences on disk as one sequence of points.  delay() makes a
+  // lazy view of a stored sequence, so nothing is read or written here.
+  auto points = plaid::delayed::zip(plaid::delayed::delay<double>(x),
                                     plaid::delayed::delay<double>(y));
 
-  // without instantiating the sequence, access its elements individually and
-  // compute the sums for both axis points
-  auto [xsum, ysum] = plaid::delayed::reduce(zipper, add_points);
-
-  // get mean of the points
+  // First pass over the data: the mean of the points.
+  auto [xsum, ysum] = plaid::delayed::reduce(points, add_points);
   double xa = xsum / n;
   double ya = ysum / n;
 
-  // map points onto line by finding the y-intercept and then
-  // also don't instantiate the mapping, just compute them one-by-one so we
-  // don't have to make a new sequence on disk so we're iterating through the
-  // zipped sequence and finding v = x - xa, the difference of the x coordinate
-  // of the point from its mean, this is squared for least-squares distance this
-  // is also multiplied by y because it's equivalent to finding the y difference
-  auto tmp = plaid::delayed::map(zipper, [=](point p) {
+  // Second pass: sum the squared x deviations, and the x deviations times y.
+  // The map is lazy too, so its result is never written to disk.
+  auto tmp = plaid::delayed::map(points, [=](point p) {
     auto [x, y] = p;
     double v = x - xa;
     return point(v * v, v * y);
   });
-
-  // so now we have a series of points that represent the squared x and y
-  // distances to the mean line so now we're going to add all of these up
-  // without instantiating
   auto [Stt, bb] = plaid::delayed::reduce(tmp, add_points);
 
-  // b = ysum/xsum = slope
+  // The fitted line passes through the mean.
   double b = bb / Stt;
-  // intercept = mean of y - mean of x * slope
-  // this is true because the line must pass through the centroid
   double a = ya - xa * b;
   return point(a, b);
 }
 
 }  // namespace plaid
-#endif
+
+#endif  // CHUNK_LINEFIT_H

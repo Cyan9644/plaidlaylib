@@ -11,7 +11,7 @@
 #include <vector>
 
 #include "ChunkSequence/Primitives/chunk_seq.h"
-#include "ChunkSequence/Primitives/secondary_primitives.h"
+#include "ChunkSequence/Primitives/primitives.h"
 #include "absl/log/check.h"
 #include "configs.h"
 #include "parlay/primitives.h"
@@ -25,7 +25,7 @@
 // recursively (a) reducing to the point farthest from the current dividing line
 // and (b) filtering the two sub-regions above the two new lines, exactly as
 // upstream does over an in-DRAM sequence -- but the reduce and the two filters
-// are the eager out-of-core primitives (ChunkReduce / ChunkFilter), so the
+// are the eager out-of-core primitives (reduce / filter), so the
 // working set streams off the SSDs and never has to fit in DRAM.
 //
 // Recursion has a DRAM base case: once a sub-region fits a caller-supplied byte
@@ -85,7 +85,7 @@ inline std::atomic<size_t>& prefix_counter() {
   return c;
 }
 
-// Remove the one-file-per-drive scratch left by a ChunkFilter under `prefix`.
+// Remove the one-file-per-drive scratch left by a filter under `prefix`.
 inline void cleanup_prefix(const std::string& prefix) {
   const auto& ssds = GetSSDList();
   for (size_t d = 0; d < ssds.size(); d++)
@@ -94,7 +94,7 @@ inline void cleanup_prefix(const std::string& prefix) {
 
 // Max-by-(area, idx) reduction returning the winning point (identity loses via
 // key = -inf).  Ties by the point's ORIGINAL idx, so it is order-independent:
-// qh_mem works on the completion-ordered output of ChunkPartition, not just an
+// qh_mem works on the completion-ordered output of partition, not just an
 // increasing-idx sequence, and picks the same mid as the out-of-core FarMonoid
 // and upstream (which ties on the element of Idxs = the original index).
 struct FarPoint {
@@ -150,7 +150,7 @@ inline parlay::sequence<uint64_t> qh_mem(parlay::sequence<hpoint> S, hpoint l,
   return parlay::flatten(parts);
 }
 
-// Farthest-point argmax as a ChunkReduce monoid: fold each hpoint into the
+// Farthest-point argmax as a reduce monoid: fold each hpoint into the
 // running best (largest (area(l,r,p), p.idx)), and combine two per-worker
 // bests.
 struct FarMonoid {
@@ -176,7 +176,7 @@ struct FarMonoid {
   }
 };
 
-// Combined min/max-by-(x,y) as a ChunkReduce monoid (upstream's
+// Combined min/max-by-(x,y) as a reduce monoid (upstream's
 // `minmax_element` with the same (x, then y) comparator).  Endpoints of the
 // top-level hull.
 struct MinMaxMonoid {
@@ -228,15 +228,15 @@ inline std::vector<uint64_t> quickhull_ext(const chunk_seq& pts, hpoint l,
   // pass that routes each point to the left sub-region (above l--mid), the
   // right sub-region (above mid--r), or drops it (inside triangle l,mid,r). The
   // two sub-regions are disjoint (mid is the apex, so no point above l--r is
-  // above both new lines), so a single ChunkPartition replaces the two
-  // ChunkFilters: one read pass and one reader/writer instead of two of each.
+  // above both new lines), so a single partition replaces the two
+  // filters: one read pass and one reader/writer instead of two of each.
   ext_split_counter().fetch_add(1, std::memory_order_relaxed);
   const hpoint mid =
-      ChunkReduce<hpoint, FarMonoid::Acc>(pts, FarMonoid{l, r}).pt;
+      plaid::reduce<hpoint, FarMonoid::Acc>(pts, FarMonoid{l, r}).pt;
 
   const std::string sp =
       scratch + "p" + std::to_string(prefix_counter().fetch_add(1));
-  std::vector<chunk_seq> parts = ChunkPartition<hpoint>(
+  std::vector<chunk_seq> parts = plaid::partition<hpoint>(
       pts, /*num_buckets=*/2, sp, [l, mid, r](const hpoint& p) -> size_t {
         if (area(l, mid, p) > 0) return 0;  // left sub-region
         if (area(mid, r, p) > 0) return 1;  // right sub-region
@@ -284,17 +284,17 @@ inline std::vector<uint64_t> UpperHull(
 
   // Endpoints: min and max by (x, y).
   const detail::MinMaxMonoid::Acc mm =
-      ChunkReduce<hpoint, detail::MinMaxMonoid::Acc>(points,
-                                                     detail::MinMaxMonoid{});
+      plaid::reduce<hpoint, detail::MinMaxMonoid::Acc>(points,
+                                                       detail::MinMaxMonoid{});
   const hpoint minp = mm.mn, maxp = mm.mx;
 
   // Points strictly above the min--max line: the upper-hull interior
-  // candidates. A 1-bucket ChunkPartition (keep-or-drop) so this too is a
+  // candidates. A 1-bucket partition (keep-or-drop) so this too is a
   // single-reader pass
-  // -- quickhull never touches the per-batch windowed ChunkFilter.
+  // -- quickhull never touches the per-batch windowed filter.
   const std::string ap = scratch_prefix + "a" +
                          std::to_string(detail::prefix_counter().fetch_add(1));
-  chunk_seq above = ChunkPartition<hpoint>(
+  chunk_seq above = plaid::partition<hpoint>(
       points, /*num_buckets=*/1, ap, [minp, maxp](const hpoint& p) -> size_t {
         return area(minp, maxp, p) > 0 ? 0 : PARTITION_DROP;
       })[0];
