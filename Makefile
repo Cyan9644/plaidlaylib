@@ -53,7 +53,7 @@ TEST_BINARIES := $(BINDIR)/primitivesTest $(BINDIR)/delayedTest \
                  $(BINDIR)/externalRmatTest $(BINDIR)/primesTest \
                  $(BINDIR)/linefitTest $(BINDIR)/fftTest
 
-# ChunkSequence examples (dual-purpose: demo + a machine-readable CSV line).
+# ChunkSequence examples.
 # primitive_demos is one binary holding every per-primitive demo, dispatched on
 # argv[1] (see ChunkSequence/examples/primitive_demos.cpp).
 EXAMPLE_BINARIES := $(BINDIR)/primesExample $(BINDIR)/kmpExample \
@@ -62,10 +62,10 @@ EXAMPLE_BINARIES := $(BINDIR)/primesExample $(BINDIR)/kmpExample \
                     $(BINDIR)/linefitExample $(BINDIR)/convex_hullExample \
                     $(BINDIR)/samplesortExample $(BINDIR)/primitive_demosExample \
                     $(BINDIR)/fftExample $(BINDIR)/fft_transposeExample \
-                    $(BINDIR)/bellman_fordExample
+                    $(BINDIR)/bellman_fordExample $(BINDIR)/external_uniqueExample
 
 
-.PHONY: all clean distclean deps test check-mounts examples bench bench-full bench-examples bench-examples-full bench-summary trace clean-bench-data format format-check
+.PHONY: all clean distclean deps test check-mounts examples format format-check
 
 all:
 	$(MAKE) deps
@@ -73,11 +73,11 @@ all:
 
 # ── formatting ──────────────────────────────────────────────────────────────────
 # Google style via .clang-format at the repo root.  Formats this repo's own
-# sources only — deps/ (fetched upstream) and results/ (generated) are excluded.
+# sources only — deps/ (fetched upstream) is excluded.
 # clang-format comes from shell.nix (clang-tools); fall back to the Nix store if
 # it is not on PATH.
 CLANG_FORMAT := $(shell command -v clang-format 2>/dev/null || echo $(firstword $(wildcard /nix/store/*-clang-tools-*/bin/clang-format)))
-FORMAT_FILES  = $(shell find . -path ./deps -prune -o -path ./results -prune -o \
+FORMAT_FILES  = $(shell find . -path ./deps -prune -o \
                   \( -name '*.cpp' -o -name '*.h' -o -name '*.cc' -o -name '*.hpp' \) -print)
 
 # Rewrite every source in place.
@@ -108,8 +108,8 @@ test: $(TEST_BINARIES)
 
 # Warn (never fail) if any SSD_ROOT path from configs.h is missing or is a plain
 # directory instead of a mount point -- an unmounted /mnt/ssdN silently puts
-# every write on the parent filesystem.  Also run by `test` and at startup by
-# the Python benchmark drivers (run_benches.py, io_trace.py, zip_depth_bench.py).  PLAID_SKIP_MOUNT_CHECK=1 silences it.
+# every write on the parent filesystem.  Also run by `test`.
+# PLAID_SKIP_MOUNT_CHECK=1 silences it.
 check-mounts:
 	@bash utils/check_mounts.sh
 
@@ -212,8 +212,6 @@ deps/abseil-cpp/install:
 # Vendored utilities -> this repo's $(OBJDIR).
 # -MMD -MP emits a .d sidecar per object listing the headers it pulled in; the
 # -include below feeds those back so a header edit rebuilds what depends on it.
-# This matters more than it used to: the whole library is four headers now, so
-# without it essentially every edit would need a manual `rm -f bin/<target>`.
 $(OBJDIR)/%.o: utils/%.cpp
 	$(CXX) $(CXXFLAGS) -MMD -MP $(INCLUDES) -c $< -o $@
 
@@ -296,107 +294,14 @@ $(BINDIR)/fftTest: ChunkSequence/tests/fft_test.cpp $(UTIL_OBJS) | deps/parlayli
 examples: $(EXAMPLE_BINARIES)
 
 # Order-only prereq: examples include upstream parlaylib example headers
-# ("parlaylib-examples/…") as their in-memory baselines, and run_benches.py
-# builds these targets directly (not via `make all`, which runs `deps` first).
+# ("parlaylib-examples/…") to check their results against.
 $(BINDIR)/%Example: ChunkSequence/examples/%.cpp $(UTIL_OBJS) | deps/parlaylib-examples
 	$(LINKD)
-
-# ── benchmarks ─────────────────────────────────────────────────────────────────
-
-# delayed_compare: one binary, swept over n at runtime.
-$(BINDIR)/delayedCompare: benchmarks/delayed_compare.cpp $(UTIL_OBJS)
-	$(LINKD)
-
-# zip_depth_compare: one binary that self-sweeps the delayed zip chain depth
-# k = 1,2,4,8,... internally (depth is a compile-time template recursion, not a
-# runtime parameter) and prints one CSV line per depth.  Exploratory: NOT part of
-# TEST_BINARIES/EXAMPLE_BINARIES or the bench/bench-full recipes -- drive it with
-# benchmarks/zip_depth_bench.py, or build and run it by hand.
-$(BINDIR)/zipDepthCompare: benchmarks/zip_depth_compare.cpp $(UTIL_OBJS)
-	$(LINKD)
-
-# chunk_size_compare: compiled once per CHUNK_SIZE via -DCHUNK_SIZE_BYTES=<stem>.
-# e.g. `make bin/chunkSizeCompare_2097152` bakes in a 2 MiB chunk size.
-$(BINDIR)/chunkSizeCompare_%: benchmarks/chunk_size_compare.cpp $(UTIL_OBJS)
-	$(CXX) $(CXXFLAGS) -DCHUNK_SIZE_BYTES=$* $(INCLUDES) $< $(UTIL_OBJS) -o $@ \
-	    $(LDFLAGS) -Wl,--start-group $(ABSL_LIBS) -Wl,--end-group
-
-# Run both benchmark sweeps and write timestamped images + CSVs under results/.
-# The Python driver builds each binary via make, runs the sweep, and plots.
-# Override the sweep via env, e.g. `make bench BENCH_CHUNK_SIZES="2097152 8388608"`.
-# `bench` uses small dev-box (tmpfs) defaults.
-bench:
-	python3 benchmarks/run_benches.py --all --outdir results
-
-# Full-scale sweep tuned for the benchmark machine (500 GiB RAM, 30x 1TB SSDs):
-# delayed scale 2^30..2^39 elements (8 B each), chunk-size test at 2^28 elements.
-# Multi-TB of I/O — intended for the real machine, not a tmpfs dev box.
-bench-full:
-	python3 benchmarks/run_benches.py --all --outdir results \
-	    --n-values "2^30 2^31 2^32 2^33 2^34 2^35 2^36 2^37 2^38 2^39" \
-	    --n 268435456 \
-	    --chunk-sizes "256KiB 512KiB 1MiB 2MiB 4MiB 8MiB 16MiB"
-
-# Opt-in examples sweep: time each example across a sweep of input SIZE (each
-# binary's element count is derived per example so all examples move the same
-# bytes; see size_to_n in run_benches.py).  Kept separate from `bench`/`bench-full`
-# (examples are heterogeneous and some are expensive).  `bench-examples` uses
-# small dev-box (tmpfs) defaults (128MiB .. 1GiB).
-bench-examples:
-	python3 benchmarks/run_benches.py --example "primes,kmp,rabin_karp,bigint_add,linefit,convex_hull,samplesort" --outdir results
-
-# Mid-scale examples sweep: input sizes up to 256 GiB.
-bench-examples-mid:
-	python3 benchmarks/run_benches.py --example "primes,kmp,rabin_karp,bigint_add,linefit,convex_hull,samplesort" --outdir results \
-	    --example-sizes "1GiB 4GiB 16GiB 64GiB 256GiB"
-
-# Full-scale examples sweep tuned for the benchmark machine (500 GiB RAM, 30x 1TB
-# SSDs): input sizes up to 2 TiB.  Multi-TB of I/O — not for a tmpfs dev box.
-# Sweeps every entry of the summary bar chart (summary_figure.py --list) with
-# the in-memory baseline UNCAPPED (--inmem-uncapped): it runs at every size
-# until it crashes (OOM), that point is rerun with the baseline off, and the
-# entry continues out-of-core only.  Any single run over 30 minutes is killed
-# (--timeout-min), which drops that point and skips the entry's larger sizes.
-# Each run is confined to a systemd scope capped at 90% of RAM (--mem-max), so
-# an over-budget baseline is OOM-killed alone instead of wedging the machine.
-# One run feeds both the per-example scale plots and `make bench-summary`.
-# Check `swapon --show` first (see CLAUDE.md).
-bench-examples-full:
-	python3 benchmarks/run_benches.py --inmem-uncapped --timeout-min 30 --outdir results \
-	    --example "$$(python3 benchmarks/summary_figure.py --list)" \
-	    --example-sizes "1GiB 4GiB 16GiB 64GiB 256GiB 1TiB 2TiB"
-
-# Combined bar chart: 20 primitives/examples, plotted as a relative-
-# performance bar chart (in-mem pinned at 1.0). Runs NO binaries itself --
-# it only reads the <name>_scale.csv files a sweep already wrote, picking each
-# entry's largest-n row with a non-blank in-mem column.  Pin it to one
-# `make bench-examples-full` run with RUN=results/<timestamp>; without RUN each
-# entry's newest CSV under results/ is used.  See benchmarks/summary_figure.py.
-bench-summary:
-	python3 benchmarks/summary_figure.py --outdir results $(foreach d,$(RUN),--dir $(d))
-
-# Single-run IO/CPU trace of one example (per-SSD read/write throughput + %util +
-# CPU over time; build/op phases marked).  Meaningful on real block devices only.
-#   make trace EXAMPLE=kmp SIZE=1GiB          (add ARGS='m ...' for extra positionals)
-trace:
-	python3 benchmarks/io_trace.py $(EXAMPLE) --size $(SIZE) $(if $(ARGS),-- $(ARGS),)
 
 # ── cleanup ────────────────────────────────────────────────────────────────────
 
 clean:
-	rm -f $(UTIL_OBJS) $(OBJDIR)/*.d $(TEST_BINARIES) $(EXAMPLE_BINARIES) \
-	      $(BINDIR)/delayedCompare $(BINDIR)/zipDepthCompare $(BINDIR)/chunkSizeCompare_*
+	rm -f $(UTIL_OBJS) $(OBJDIR)/*.d $(TEST_BINARIES) $(EXAMPLE_BINARIES)
 
 distclean: clean
 	rm -rf deps $(BINDIR) $(OBJDIR)
-
-# Remove files the benchmarks left behind: per-drive data (iota<drive> inputs +
-# every pipeline's intermediates) under /mnt/ssd*, cleared between every sweep
-# point already but worth a manual pass after a crash or an interrupted run.
-# Leaves results/ (the actual figures/CSVs) alone unless CLEAN_BENCH_ARGS adds
-# --results.  See benchmarks/clean_bench_data.sh --help for all options.
-#   make clean-bench-data
-#   make clean-bench-data CLEAN_BENCH_ARGS=--dry-run
-#   make clean-bench-data CLEAN_BENCH_ARGS=--results
-clean-bench-data:
-	bash benchmarks/clean_bench_data.sh $(CLEAN_BENCH_ARGS)

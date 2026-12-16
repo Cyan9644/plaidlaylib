@@ -2,8 +2,7 @@
 # Warn (never fail) when any of the SSD_COUNT paths named by configs.h's
 # SSD_ROOT is missing or is a plain directory rather than a mount point.  An
 # unmounted /mnt/ssdN silently sends every write to the parent filesystem
-# (usually /): benchmarks then measure the wrong device and a large run can
-# fill the root disk.
+# (usually /), where a large run can fill the root disk.
 #
 # SSD_COUNT / SSD_ROOT are read straight from configs.h so this can't drift
 # from the C++ side.  Set PLAID_SKIP_MOUNT_CHECK=1 to silence (e.g. a
